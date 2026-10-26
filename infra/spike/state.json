@@ -29,5 +29,8 @@
   ],
   "capacityProviderIdIdle": "botmux_spike_idle-Ga168yKsPz",
   "runtimeArnIdle": "arn:aws:bedrock-agentcore:ap-southeast-1:870414140965:runtime/botmux_claude_spike_idle-QiZbstC2SB",
-  "runtimeIdIdle": "botmux_claude_spike_idle-QiZbstC2SB"
+  "runtimeIdIdle": "botmux_claude_spike_idle-QiZbstC2SB",
+  "capacityProviderIdMain": "botmux_cp_main-5PeXVpQjJb",
+  "runtimeArnMain": "arn:aws:bedrock-agentcore:ap-southeast-1:870414140965:runtime/botmux_claude-hlfd608opR",
+  "runtimeIdMain": "botmux_claude-hlfd608opR"
 }
