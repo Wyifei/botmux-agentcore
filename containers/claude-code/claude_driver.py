@@ -116,10 +116,9 @@ class ClaudeDriver:
         )
 
     def _prompt(self, req: TurnRequest) -> str:
-        if not req.attachments:
-            return req.prompt
-        listing = "\n".join(f"- {p}" for p in req.attachments)
-        return f"{req.prompt}\n\n<attachments>\n{listing}\n</attachments>"
+        # The provider already rewrote botmux's <attachments> paths to the
+        # files the service materialized under /mnt/workspace/.botmux.
+        return req.prompt
 
     async def run(self, req: TurnRequest, emit: Emit) -> None:
         async for msg in query(prompt=self._prompt(req), options=self._options(req)):

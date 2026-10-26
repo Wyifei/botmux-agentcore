@@ -95,12 +95,12 @@ class FakeAgentCore {
   }
 }
 
-function harness({ fake = new FakeAgentCore(), ledgerDir } = {}) {
+function harness({ fake = new FakeAgentCore(), ledgerDir, attachmentsRoot = '/nonexistent' } = {}) {
   const events = [];
   const ledger = new Ledger(ledgerDir ?? mkdtempSync(join(tmpdir(), 'ledger-')));
   let durable;
   const runner = new Runner({
-    client: fake, ledger, config: CONFIG, sleep: async () => {},
+    client: fake, ledger, config: CONFIG, sleep: async () => {}, attachmentsRoot,
     emit: event => {
       // Every line must parse under botmux's real protocol parser…
       const line = JSON.stringify(event);
@@ -339,4 +339,18 @@ test('missing configuration fails start with a correlated failure', async () => 
   assert.equal(events[0].code, 'config_missing');
   assert.equal(events[0].requestId, 'r1');
   assert.ok(protocol.parseRemoteRunnerEventLine(JSON.stringify(events[0])));
+});
+
+test('turn content attachments are uploaded with start_turn and their paths rewritten', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'att-root-'));
+  const { mkdirSync, writeFileSync } = await import('node:fs');
+  mkdirSync(join(root, 'app', 'om_9'), { recursive: true });
+  writeFileSync(join(root, 'app', 'om_9', 'a.png'), 'png');
+  const h = harness({ attachmentsRoot: root });
+  await h.cmd('start', { sessionId: 'sess-1', cwd: '/tmp' });
+  await h.cmd('turn', { turnId: 'om_9', content: `<attachments><image n="1" path="${join(root, 'app', 'om_9', 'a.png')}" /></attachments>看这张图` });
+  await h.settle();
+  const start = h.fake.calls.find(c => c.op === 'start_turn').payload;
+  assert.deepEqual(start.attachments.map(a => a.name), ['01-a.png']);
+  assert.match(start.prompt, /path="\/mnt\/workspace\/\.botmux\/attachments\/om_9\/01-a\.png"/);
 });

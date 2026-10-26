@@ -6,6 +6,7 @@
 // It holds no durable state of its own beyond the reclaim ledger: everything
 // needed to resume lives in the backend state botmux persists.
 import { ContainerOpError } from './agentcore-client.mjs';
+import { defaultAttachmentsRoot, extractAttachments } from './attachments.mjs';
 
 export const PROTOCOL = 'botmux.remote-runner';
 export const VERSION = 1;
@@ -65,8 +66,14 @@ export function progressText(event) {
 }
 
 export class Runner {
-  constructor({ client, ledger, config, emit, sleep = ms => new Promise(r => setTimeout(r, ms)), log = () => {} }) {
+  constructor({
+    client, ledger, config, emit,
+    sleep = ms => new Promise(r => setTimeout(r, ms)),
+    log = () => {},
+    attachmentsRoot = defaultAttachmentsRoot(),
+  }) {
     this.client = client;
+    this.attachmentsRoot = attachmentsRoot;
     this.ledger = ledger;
     this.config = config;
     this.emitRaw = emit;
@@ -254,10 +261,15 @@ export class Runner {
 
   async runTurn(command, turn) {
     const caller = command.trustedCaller ?? {};
+    const { content, attachments, skipped } = extractAttachments(command.content, {
+      turnId: command.turnId, root: this.attachmentsRoot,
+    });
+    if (skipped.length) this.log(`turn ${command.turnId}: ${skipped.length} attachment(s) not shipped: ${skipped.join(', ')}`);
     const startPayload = {
       op: 'start_turn',
       turnId: command.turnId,
-      prompt: command.content,
+      prompt: content,
+      ...(attachments.length ? { attachments } : {}),
       ...(this.state.agentThreadId ? { resumeThreadId: this.state.agentThreadId } : {}),
       ...(this.model ? { model: this.model } : {}),
       ...(this.reasoningEffort ? { reasoningEffort: this.reasoningEffort } : {}),
