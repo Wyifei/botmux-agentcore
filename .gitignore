@@ -1,8 +1,8 @@
-node_modules/
 __pycache__/
-*.pyc
-.venv/
-cdk.out/
 .env
-*.local.json
 .pytest_cache/
+.venv/
+*.local.json
+*.pyc
+cdk.out/
+node_modules/

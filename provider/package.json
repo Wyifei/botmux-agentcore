@@ -1,0 +1,20 @@
+{
+  "name": "botmux-agentcore-runner",
+  "version": "0.1.0",
+  "private": true,
+  "description": "botmux remote-runner provider that runs agent turns on Amazon Bedrock AgentCore Runtime",
+  "type": "module",
+  "bin": {
+    "botmux-agentcore-runner": "bin/botmux-agentcore-runner.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@aws-sdk/client-bedrock-agentcore": "3.1156.0",
+    "@smithy/node-http-handler": "4.12.1"
+  }
+}
