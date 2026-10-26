@@ -9,7 +9,7 @@
 | 项 | 结论 | 核实情况（2026-10-26，只读查询） |
 |---|---|---|
 | AWS 账号 | 当前账号 `870414140965` | STS GetCallerIdentity |
-| 区域 | 新加坡 `ap-southeast-1` | `ListCapacityProviders` 和 `ListAgentRuntimes` 能正常调用，目前都是空的 |
+| 区域 | ~~新加坡 `ap-southeast-1`~~ → **东京 `ap-northeast-1`**（2026-10-26 迁移：AgentCore Registry 在新加坡还在规划中，东京已可用） | `ListCapacityProviders` 和 `ListAgentRuntimes` 能正常调用，目前都是空的 |
 | 模型 | `global.anthropic.claude-sonnet-5-5` | 在该区域的推理配置文件列表里，状态为 ACTIVE |
 | 实例架构 | arm64（`LINUX_ARM64`） | — |
 | 第一期范围 | **只做 Claude Code**，Codex 放到第二期 | — |

@@ -1,0 +1,20 @@
+[
+  {
+    "larkAppId": "cli_xxxxxxxxxxxxxxxx",
+    "larkAppSecret": "<keep your existing value>",
+    "cliId": "remote-runner",
+    "backendType": "remote-runner",
+    "displayName": "Claude Code (AgentCore)",
+    "cliPathOverride": "/absolute/path/to/botmux-agentcore/provider/bin/botmux-agentcore-runner.mjs",
+    "remoteRunner": {
+      "expectedProvider": "agentcore",
+      "handshakeTimeoutMs": 300000
+    },
+    "env": {
+      "AGENTCORE_RUNTIME_ARN": "<stack output RuntimeArn>",
+      "AGENTCORE_CAPACITY_PROVIDER_ID": "<stack output CapacityProviderId>",
+      "AGENTCORE_LEDGER_TABLE": "<stack output LedgerTable>",
+      "AWS_REGION": "ap-northeast-1"
+    }
+  }
+]

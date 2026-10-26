@@ -99,7 +99,8 @@ export class BotmuxAgentCoreStack extends Stack {
       managedPolicies: [iam.ManagedPolicy.fromAwsManagedPolicyName('BedrockAgentCoreRuntimeInstancesOperatorRolePolicy')],
     });
     // The AWS managed operator policy only passes roles with this name prefix.
-    const instanceRoleName = `AmazonBedrockAgentCoreCapacityProviderDefaultInstanceRole-${this.stackName}`.slice(0, 64);
+    // IAM names are case-insensitive and capped at 64 characters.
+    const instanceRoleName = 'AmazonBedrockAgentCoreCapacityProviderDefaultInstanceRole-cdk';
     const instanceRole = new iam.Role(this, 'InstanceRole', {
       roleName: instanceRoleName,
       assumedBy: new iam.ServicePrincipal('ec2.amazonaws.com'),
@@ -236,6 +237,8 @@ export class BotmuxAgentCoreStack extends Stack {
       onCreate: logCall('associateKmsKey', { logGroupName: runtimeLogGroupName, kmsKeyId: logKey.keyArn }),
       policy: cr.AwsCustomResourcePolicy.fromStatements([
         new iam.PolicyStatement({ actions: ['logs:AssociateKmsKey'], resources: [runtimeLogGroupArn, `${runtimeLogGroupArn}:*`] }),
+        // AssociateKmsKey validates the key with the caller's credentials.
+        new iam.PolicyStatement({ actions: ['kms:DescribeKey'], resources: [logKey.keyArn] }),
       ]),
       installLatestAwsSdk: false,
     });

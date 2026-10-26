@@ -1,37 +1,5 @@
 {
+  "note": "阶段 0 的新加坡（ap-southeast-1）手工资源已于 2026-10-26 全部删除，并迁移到东京（ap-northeast-1），改由 infra/cdk 管理。",
   "region": "ap-southeast-1",
-  "account": "870414140965",
-  "tag": "project=botmux-agentcore",
-  "vpc": "vpc-06bbb6d62a2b106b2",
-  "publicSubnet": "subnet-02b4e0d46d768b05a",
-  "privateSubnets": [
-    "subnet-07102992fe10cfe4d",
-    "subnet-0c09cb8d6eb37e417"
-  ],
-  "igw": "igw-0c7ca1e2c3b4fb36d",
-  "eipAlloc": "eipalloc-0015cf03e8594b98a",
-  "nat": "nat-0f8c4a6e310fed06b",
-  "rtPublic": "rtb-07553a87d4c3ec523",
-  "rtPrivate": "rtb-0cf99acfea9f669b0",
-  "sg": "sg-0d3878698c75ef215",
-  "s3Endpoint": "vpce-0af6c76a00b351d39",
-  "operatorRole": "arn:aws:iam::870414140965:role/BotmuxAgentCoreCapacityProviderOperatorRole",
-  "instanceRole": "AmazonBedrockAgentCoreCapacityProviderDefaultInstanceRole-botmux",
-  "instanceProfile": "AmazonBedrockAgentCoreCapacityProviderDefaultInstanceRole-botmux",
-  "execRole": "BotmuxAgentCoreClaudeExecRole",
-  "ecrRepo": "botmux-agentcore/claude-code",
-  "capacityProviderIdMain": "botmux_cp_main-5PeXVpQjJb",
-  "runtimeArnMain": "arn:aws:bedrock-agentcore:ap-southeast-1:870414140965:runtime/botmux_claude-hlfd608opR",
-  "runtimeIdMain": "botmux_claude-hlfd608opR",
-  "deleted": {
-    "runtimes": [
-      "botmux_claude_spike",
-      "botmux_claude_spike_idle"
-    ],
-    "capacityProviders": [
-      "botmux_spike-FSTdy5B7Se",
-      "botmux_spike_idle-Ga168yKsPz"
-    ],
-    "at": "2026-10-26"
-  }
+  "deletedAt": "2026-10-26"
 }
