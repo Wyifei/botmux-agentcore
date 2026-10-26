@@ -1,9 +1,11 @@
 {
   "BotmuxAgentCore": {
+    "GatewayUrl": "https://botmux-gateway-zoudl0rn1x.gateway.bedrock-agentcore.ap-northeast-1.amazonaws.com/mcp",
     "OnlineEvaluationConfigId": "botmux_claude_code_eval-BW72ZI35Eh",
     "ProviderRoleArn": "arn:aws:iam::870414140965:role/BotmuxAgentCore-ProviderRole8C857CEE-toVkRnvA4wLO",
     "CapacityProviderId": "botmux_claude_code_cp-BRAdRXJCbQ",
     "RuntimeArn": "arn:aws:bedrock-agentcore:ap-northeast-1:870414140965:runtime/botmux_claude_code-K7QuVbBX7Y",
+    "RegistryId": "zd7AeHpql86NB3kZ",
     "LedgerTable": "BotmuxAgentCore-LedgerB7379752-1MZ03L2COUCCE"
   }
 }

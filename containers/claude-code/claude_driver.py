@@ -102,6 +102,10 @@ class ClaudeDriver:
         env: dict[str, str] = dict(CLI_TELEMETRY_ENV)
         # The in-container `botmux` shim addresses the turn it runs in.
         env["BOTMUX_TURN_ID"] = req.turn_id
+        # opentelemetry-instrument puts ADOT's sitecustomize on PYTHONPATH for
+        # the service; without this every Python program Claude runs (the shim,
+        # the user's code, tests) would be auto-instrumented too.
+        env["PYTHONPATH"] = ""
         user_id = req.caller.get("unionId") or req.caller.get("openId")
         if isinstance(user_id, str):
             # Coding Agent Insights groups the CLI's native usage by user.

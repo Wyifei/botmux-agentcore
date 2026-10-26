@@ -26,6 +26,17 @@ readline.createInterface({ input: child.stdout }).on('line', line => {
   const short = event.type === 'progress' ? JSON.stringify(event.content).slice(0, 120) : '';
   console.log(`← ${event.type}${event.status ? `:${event.status}` : ''} ${short}`);
   for (const w of [...waiters]) if (w.match(event)) { waiters.splice(waiters.indexOf(w), 1); w.resolve(event); }
+  // Stand in for the botmux host's side of outbound_message / session_tool.
+  if (event.type === 'outbound_message') {
+    console.log(`  host ← botmux send: ${JSON.stringify(event.content)} images=${event.images?.length ?? 0}`);
+    send('outbound_message_result', { operationId: event.operationId, turnId: event.turnId, generation: event.generation,
+      result: { outcome: 'delivered', messageId: 'om_e2e_host' } });
+  }
+  if (event.type === 'session_tool') {
+    console.log(`  host ← session_tool: ${JSON.stringify(event.request)}`);
+    send('session_tool_result', { operationId: event.operationId, turnId: event.turnId, generation: event.generation,
+      result: { outcome: 'completed', exitCode: 0, stdout: '[e2e] 3 messages: hello / 你好 / 测试\n', stderr: '' } });
+  }
 });
 
 function send(type, fields = {}) {
@@ -62,10 +73,15 @@ const sessionId = `e2e-${randomUUID()}`;
 await request('hello', { sessionId, requiredCapabilities: ['start', 'resume', 'turn', 'cancel', 'detach', 'reattach', 'status'] }, e => e.type === 'hello');
 const ready = await request('start', { sessionId, cwd: '/tmp' }, e => e.type === 'ready', 300_000);
 console.log(`  state: gen=${ready.state.generation} ${ready.state.remoteSessionId}`);
-await turn('turn-1', "Create a file named e2e.txt containing the word 'flamingo', then reply with one short sentence.");
-const second = await turn('turn-2', 'Which word did you write into the file? Answer in one word.');
-if (!/flamingo/i.test(second.content)) throw new Error('second turn did not remember the first turn');
-console.log(`  usage: ${JSON.stringify(second.usage?.snapshot.tokens)}`);
+if (process.env.E2E_SCENARIO === 'tools') {
+  await turn('turn-1', 'Run `botmux send "e2e progress from the shim"` and then `botmux history --limit 3`. '
+    + 'Then list the names of the MCP tools you have whose names contain "registry". Reply briefly.');
+} else {
+  await turn('turn-1', "Create a file named e2e.txt containing the word 'flamingo', then reply with one short sentence.");
+  const second = await turn('turn-2', 'Which word did you write into the file? Answer in one word.');
+  if (!/flamingo/i.test(second.content)) throw new Error('second turn did not remember the first turn');
+  console.log(`  usage: ${JSON.stringify(second.usage?.snapshot.tokens)}`);
+}
 await request('cancel', {}, e => e.type === 'status' && e.status === 'closed', 60_000);
 console.log(`OK session=${ready.state.providerState.runtimeSessionId} events=${seen.length}`);
 child.stdin.end();
