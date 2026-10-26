@@ -16,19 +16,36 @@ export class ContainerOpError extends Error {
   }
 }
 
+/** Region of an AgentCore ARN (sessions keep working after the bot moves region). */
+export function regionOf(arn, fallback) {
+  const parts = String(arn ?? '').split(':');
+  return parts[0] === 'arn' && parts[3] ? parts[3] : fallback;
+}
+
 export class AgentCoreClient {
   constructor({ region, requestTimeoutMs = 300_000 }) {
-    this.client = new BedrockAgentCoreClient({
-      region,
-      maxAttempts: 1,
-      // A cold `hello` provisions an EC2 instance (~55–100s, spike S1/S8b).
-      requestHandler: new NodeHttpHandler({ requestTimeout: requestTimeoutMs, connectionTimeout: 30_000 }),
-    });
+    this.region = region;
+    this.requestTimeoutMs = requestTimeoutMs;
+    this.clients = new Map();
+  }
+
+  /** One SDK client per region: a session talks to the region its runtime lives in. */
+  clientFor(arn) {
+    const region = regionOf(arn, this.region);
+    if (!this.clients.has(region)) {
+      this.clients.set(region, new BedrockAgentCoreClient({
+        region,
+        maxAttempts: 1,
+        // A cold `hello` provisions an EC2 instance (~55–100s, spike S1/S8b).
+        requestHandler: new NodeHttpHandler({ requestTimeout: this.requestTimeoutMs, connectionTimeout: 30_000 }),
+      }));
+    }
+    return this.clients.get(region);
   }
 
   /** Invoke one container op. Resolves the `{ ok: true, ... }` body. */
   async invoke({ runtimeArn, qualifier, runtimeSessionId, runtimeUserId }, payload) {
-    const response = await this.client.send(new InvokeAgentRuntimeCommand({
+    const response = await this.clientFor(runtimeArn).send(new InvokeAgentRuntimeCommand({
       agentRuntimeArn: runtimeArn,
       qualifier,
       runtimeSessionId,
@@ -49,10 +66,10 @@ export class AgentCoreClient {
   }
 
   async stopSession({ runtimeArn, qualifier, runtimeSessionId }) {
-    await this.client.send(new StopRuntimeSessionCommand({ agentRuntimeArn: runtimeArn, qualifier, runtimeSessionId }));
+    await this.clientFor(runtimeArn).send(new StopRuntimeSessionCommand({ agentRuntimeArn: runtimeArn, qualifier, runtimeSessionId }));
   }
 
-  async deleteSession({ capacityProviderId, runtimeSessionId }) {
-    await this.client.send(new DeleteCapacityProviderSessionCommand({ capacityProviderId, sessionId: runtimeSessionId }));
+  async deleteSession({ runtimeArn, capacityProviderId, runtimeSessionId }) {
+    await this.clientFor(runtimeArn).send(new DeleteCapacityProviderSessionCommand({ capacityProviderId, sessionId: runtimeSessionId }));
   }
 }

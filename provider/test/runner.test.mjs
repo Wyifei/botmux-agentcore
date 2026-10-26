@@ -284,6 +284,63 @@ test('resume onto an empty volume fails, deletes the stray session and marks the
   assert.equal((await second.ledger.get(rsid)).status, 'deleted');
 });
 
+test('reattach to a deleted runtime reports ready as a tombstone so /close can succeed', async () => {
+  const fake = new FakeAgentCore();
+  const ledgerDir = mkdtempSync(join(tmpdir(), 'ledger-'));
+  const first = harness({ fake, ledgerDir });
+  await first.cmd('start', { sessionId: 'sess-1', cwd: '/tmp' });
+  const state = first.of('ready')[0].state;
+  const rsid = state.providerState.runtimeSessionId;
+  fake.invoke = async () => {
+    throw Object.assign(new Error("No endpoint or agent found with qualifier 'DEFAULT'"), { name: 'ResourceNotFoundException' });
+  };
+  fake.stopSession = async () => { throw new Error('must not stop a tombstoned session'); };
+
+  const second = harness({ fake, ledgerDir });
+  await second.cmd('resume', { sessionId: 'sess-1', cwd: '/tmp', state, resumeMode: 'reattach' });
+  assert.equal(second.events[0].type, 'ready');
+  assert.deepEqual(second.events[0].state, state, 'tombstone must not change the durable state');
+  assert.equal((await second.ledger.get(rsid)).status, 'deleted');
+
+  await second.cmd('turn', { turnId: 'turn-1', content: 'hi' });
+  const failure = second.of('failure')[0];
+  assert.equal(failure.code, 'runtime_gone');
+  assert.equal(failure.turnId, 'turn-1');
+  assert.match(failure.message, /\/close/);
+
+  await second.cmd('cancel', {});
+  assert.equal(second.of('status').at(-1).status, 'closed');
+});
+
+test('rebuild of a deleted runtime still fails', async () => {
+  const fake = new FakeAgentCore();
+  const first = harness({ fake });
+  await first.cmd('start', { sessionId: 'sess-1', cwd: '/tmp' });
+  const state = first.of('ready')[0].state;
+  fake.invoke = async () => { throw Object.assign(new Error('gone'), { name: 'ResourceNotFoundException' }); };
+  const second = harness({ fake });
+  await second.cmd('resume', { sessionId: 'sess-1', cwd: '/tmp', state, resumeMode: 'rebuild' });
+  assert.equal(second.events[0].type, 'failure');
+  assert.equal(second.events[0].code, 'runtime_gone');
+});
+
+test('reattach of a reaped session is a tombstone and never invokes AgentCore', async () => {
+  const fake = new FakeAgentCore();
+  const ledgerDir = mkdtempSync(join(tmpdir(), 'ledger-'));
+  const first = harness({ fake, ledgerDir });
+  await first.cmd('start', { sessionId: 'sess-1', cwd: '/tmp' });
+  const state = first.of('ready')[0].state;
+  await first.ledger.update(state.providerState.runtimeSessionId, { status: 'deleted' });
+  const callsBefore = fake.calls.length;
+  const second = harness({ fake, ledgerDir });
+  await second.cmd('resume', { sessionId: 'sess-1', cwd: '/tmp', state, resumeMode: 'reattach' });
+  await second.cmd('cancel', {});
+  assert.equal(second.events[0].type, 'ready');
+  assert.equal(second.of('status').at(-1).status, 'closed');
+  assert.equal(fake.calls.length, callsBefore);
+  assert.deepEqual(fake.stopped, []);
+});
+
 test('an instance replaced mid-turn advances the generation before the terminal event', async () => {
   const h = harness();
   await h.cmd('start', { sessionId: 'sess-1', cwd: '/tmp' });

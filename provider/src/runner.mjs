@@ -87,6 +87,7 @@ export class Runner {
     this.sleep = sleep;
     this.log = log;
     this.state = undefined;
+    this.tombstone = null;
     this.status = 'starting';
     this.activeTurn = null;
     this.model = undefined;
@@ -229,13 +230,13 @@ export class Runner {
       return;
     }
     this.takeLaunchOptions(command);
+    const rebuild = command.resumeMode === 'rebuild';
     const record = await this.ledger.get(ps.runtimeSessionId);
     if (record?.status === 'deleted') {
       // Checked BEFORE invoking: a deleted id would silently provision a new,
       // empty instance (spike S10).
-      this.fail(command, 'workspace_expired',
-        '远端工作区已过期并被清理（会话关闭超过保留期）。请在话题里发送新消息开启新会话。');
-      return;
+      return this.remoteGone(command, state, 'workspace_expired', rebuild,
+        '远端工作区已过期并被清理（会话关闭超过保留期）。');
     }
     this.state = state;
     // Mark active before invoking so the reaper does not reclaim the volume
@@ -243,25 +244,55 @@ export class Runner {
     await this.ledger.update(ps.runtimeSessionId, {
       status: 'active', lastActivityAt: new Date().toISOString(), closedAt: null,
     });
-    const hello = await this.client.invoke(this.target, {
-      op: 'hello', botmuxSessionId: ps.botmuxSessionId, expectExisting: true,
-      ...(this.repository ? { repository: this.repository } : {}),
-    });
+    let hello;
+    try {
+      hello = await this.client.invoke(this.target, {
+        op: 'hello', botmuxSessionId: ps.botmuxSessionId, expectExisting: true,
+        ...(this.repository ? { repository: this.repository } : {}),
+      });
+    } catch (error) {
+      if (error?.name !== 'ResourceNotFoundException') throw error;
+      // The runtime (or its endpoint) no longer exists: nothing remote is left.
+      await this.ledger.update(ps.runtimeSessionId, { status: 'deleted', deletedAt: new Date().toISOString(), deletedReason: 'runtime_gone' });
+      return this.remoteGone(command, state, 'runtime_gone', rebuild, '远端运行环境已不存在（runtime 已删除）。');
+    }
     this.logRepository(hello);
     if (hello.workspace !== 'matched') {
       // A fresh empty volume was provisioned for a session we believed alive:
       // never adopt it as the old conversation, and release it right away.
       await this.client.deleteSession(this.target).catch(error => this.log(`delete after lost workspace failed: ${error}`));
       await this.ledger.update(ps.runtimeSessionId, { status: 'deleted', deletedAt: new Date().toISOString(), deletedReason: 'workspace_lost' });
-      this.fail(command, 'workspace_lost', '远端工作区已丢失，无法恢复原会话。请在话题里发送新消息开启新会话。');
+      return this.remoteGone(command, state, 'workspace_lost', rebuild, '远端工作区已丢失，无法恢复原会话。');
+    }
+    this.observeBoot(hello.bootId, { force: rebuild });
+    this.status = 'ready';
+    this.emit({ type: 'ready', requestId: command.requestId, state: this.state });
+  }
+
+  /**
+   * The session's remote resources provably no longer exist.
+   *
+   * rebuild ("恢复会话"): fail — the user asked for the old conversation.
+   * reattach (daemon/worker restart, or the close path): report ready in
+   * tombstone mode so botmux can still close the session — cancelling
+   * nothing is trivially proven — while every turn fails with guidance.
+   */
+  remoteGone(command, state, code, rebuild, reason) {
+    if (rebuild) {
+      this.fail(command, code, `${reason}请在话题里发送新消息开启新会话。`);
       return;
     }
-    this.observeBoot(hello.bootId, { force: command.resumeMode === 'rebuild' });
+    this.state = state;
+    this.tombstone = { code, message: `${reason}请先发送 /close 关闭本话题的会话，再发送新消息开启新会话。` };
     this.status = 'ready';
     this.emit({ type: 'ready', requestId: command.requestId, state: this.state });
   }
 
   turn(command) {
+    if (this.tombstone) {
+      this.fail(command, this.tombstone.code, this.tombstone.message, { turnId: command.turnId });
+      return;
+    }
     if (this.activeTurn) {
       this.fail(command, 'turn_active', `turn ${this.activeTurn.turnId} is still running`,
         { turnId: command.turnId, retryable: true });
@@ -442,7 +473,7 @@ export class Runner {
   }
 
   async cancel(command) {
-    if (!this.state) {
+    if (!this.state || this.tombstone) {
       this.status = 'closed';
       this.emit({ type: 'status', requestId: command.requestId, status: 'closed' });
       return;
