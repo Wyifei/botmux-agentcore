@@ -29,7 +29,7 @@ def query(group: str, session_id: str) -> list[dict]:
 def main() -> None:
     session_id = sys.argv[1]
     evaluators = sys.argv[2:] or ["Builtin.Helpfulness", "Builtin.GoalSuccessRate", "Builtin.ToolSelectionAccuracy"]
-    group = f"/aws/bedrock-agentcore/runtimes/{STATE["runtimeIdMain"]}-DEFAULT"
+    group = f"/aws/bedrock-agentcore/runtimes/{STATE['runtimeIdMain']}-DEFAULT"
     spans = query(group, session_id) + query("aws/spans", session_id)
     print(f"spans: {len(spans)}")
     for evaluator in evaluators:
