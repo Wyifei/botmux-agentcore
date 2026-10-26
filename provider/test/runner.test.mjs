@@ -74,6 +74,10 @@ class FakeAgentCore {
         turn.delivered = Math.max(turn.delivered, ...events.map(e => e.seq), 0);
         return ok({ events, done: turn.delivered >= turn.events.length });
       }
+      case 'tool_result': {
+        this.toolResults = [...(this.toolResults ?? []), payload];
+        return ok({ resolved: true });
+      }
       case 'cancel_turn': {
         const turn = s.turns.get(payload.turnId);
         if (turn) turn.cancelled = true;
@@ -129,7 +133,10 @@ function harness({ fake = new FakeAgentCore(), ledgerDir, attachmentsRoot = '/no
 test('hello advertises the base capabilities', async () => {
   const h = harness();
   await h.cmd('hello', { sessionId: 's1', requiredCapabilities: [] });
-  assert.deepEqual(h.events[0].capabilities, ['start', 'resume', 'turn', 'cancel', 'detach', 'reattach', 'status']);
+  assert.deepEqual(h.events[0].capabilities.slice(0, 7), ['start', 'resume', 'turn', 'cancel', 'detach', 'reattach', 'status']);
+  for (const capability of ['outbound_message', 'session_tool', 'session_tool_schedule']) {
+    assert.ok(h.events[0].capabilities.includes(capability));
+  }
   assert.equal(h.events[0].provider, 'agentcore');
 });
 
@@ -370,4 +377,29 @@ test('hello carries the configured repository and every invoke carries runtimeUs
   while (runner.activeTurn) await runner.activeTurn.done;
   assert.deepEqual(seen[0].payload.repository, { url: 'acme/app', branch: 'main' });
   assert.ok(seen.every(c => c.target.runtimeUserId === runtimeSessionIdFor('s1')));
+});
+
+test('shim requests become protocol events and botmux results flow back to the container', async () => {
+  const h = harness();
+  await h.cmd('start', { sessionId: 'sess-1', cwd: '/tmp' });
+  h.fake.script = [
+    { type: 'outbound', operationId: 'outbound-1', message: { content: '进度', responseKind: 'progress', mention: 'none',
+      images: [{ name: '1-a.png', mimeType: 'image/png', dataBase64: 'iVBORw0KGgo=' }] } },
+    { type: 'session_tool', operationId: 'session_tool-1', request: { tool: 'history', limit: 5 } },
+    { type: 'final', content: 'done' },
+  ];
+  await h.cmd('turn', { turnId: 'turn-1', content: 'hi' });
+  await h.settle();
+  const outbound = h.of('outbound_message')[0];
+  assert.equal(outbound.operationId, 'outbound-1');
+  assert.equal(outbound.generation, 1);
+  assert.equal(outbound.images[0].name, '1-a.png');
+  assert.deepEqual(h.of('session_tool')[0].request, { tool: 'history', limit: 5 });
+
+  await h.cmd('outbound_message_result', { operationId: 'outbound-1', turnId: 'turn-1', generation: 1,
+    result: { outcome: 'delivered', messageId: 'om_x' } });
+  await h.cmd('session_tool_result', { operationId: 'session_tool-1', turnId: 'turn-1', generation: 1,
+    result: { outcome: 'completed', exitCode: 0, stdout: 'x', stderr: '' } });
+  assert.deepEqual(h.fake.toolResults.map(r => [r.operationId, r.result.outcome]),
+    [['outbound-1', 'delivered'], ['session_tool-1', 'completed']]);
 });

@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""botmux (remote): the subset of the botmux CLI a Remote Runner turn can use.
+
+Requests travel to botmux through the remote-runner protocol; botmux applies
+its normal routing, mention rules and authorization. Destinations (chat,
+topic, bot) are never chosen here: they are always the current turn's.
+
+    botmux send [TEXT] [--images a.png ...] [--mention requester | --mention <id> ...]
+    botmux history [--limit N] [--scope session|thread|chat|ambient] [--with-card-json]
+    botmux quoted <om_id> [--raw]
+    botmux bots list
+    botmux skill list | show <name> | read <name> <path> | resources <name>
+    botmux schedule list
+    botmux schedule add --schedule <expr> --prompt <text> [--name ..] [--position ..] [--silent] ...
+    botmux schedule update <taskId> [--prompt ..] [--calendar ..|--clear-calendar] [--calendar-day-type ..]
+    botmux schedule remove|pause|resume|run <taskId>
+"""
+import argparse
+import base64
+import json
+import os
+import re
+import socket
+import sys
+from pathlib import Path
+
+SOCKET_PATH = os.environ.get("BOTMUX_TOOL_SOCKET", "/tmp/botmux-tool.sock")
+MIME = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp"}
+MAX_IMAGES = 4
+MAX_IMAGE_BYTES = 2 * 1024 * 1024
+MAX_CONTENT_BYTES = 32 * 1024
+QUOTED_DIR = Path("/mnt/workspace/.botmux/quoted")
+
+
+def die(message, code=2):
+    print(f"botmux: {message}", file=sys.stderr)
+    sys.exit(code)
+
+
+def call(kind, body):
+    turn_id = os.environ.get("BOTMUX_TURN_ID")
+    if not turn_id:
+        die("not running inside a botmux turn (BOTMUX_TURN_ID is unset)")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        try:
+            sock.connect(SOCKET_PATH)
+        except OSError as e:
+            die(f"cannot reach the botmux bridge: {e}")
+        sock.sendall((json.dumps({"kind": kind, "turnId": turn_id, "body": body}) + "\n").encode())
+        data = b""
+        while not data.endswith(b"\n"):
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    return json.loads(data or b"{}")
+
+
+def image_payload(paths):
+    if len(paths) > MAX_IMAGES:
+        die(f"at most {MAX_IMAGES} images per message")
+    images, total = [], 0
+    for i, raw in enumerate(paths):
+        path = Path(raw)
+        mime = MIME.get(path.suffix.lower())
+        if mime is None:
+            die(f"{raw}: only png, jpeg, gif and webp images can be sent")
+        blob = path.read_bytes()
+        total += len(blob)
+        if total > MAX_IMAGE_BYTES:
+            die("images exceed 2 MiB in total")
+        stem = re.sub(r"[^A-Za-z0-9._-]", "_", path.stem).lstrip("._-") or "image"
+        ext = ".jpg" if path.suffix.lower() == ".jpeg" else path.suffix.lower()
+        images.append({"name": f"{i + 1}-{stem}"[:110] + ext, "mimeType": mime, "dataBase64": base64.b64encode(blob).decode()})
+    return images
+
+
+def cmd_send(a):
+    text = a.text if a.text is not None else sys.stdin.read()
+    if not text.strip() and not a.images:
+        die("nothing to send")
+    if len(text.encode()) > MAX_CONTENT_BYTES:
+        die("message exceeds 32 KiB")
+    body = {"content": text, "responseKind": a.response_kind, "mention": "none"}
+    if a.mention:
+        if a.mention == ["requester"]:
+            body["mention"] = "requester"
+        else:
+            body["mention"], body["mentions"] = "explicit", a.mention
+    if a.images:
+        body["images"] = image_payload([p for group in a.images for p in group.split(",") if p])
+    result = call("outbound", {"message": body})
+    if result.get("outcome") == "delivered":
+        print(f"sent ({result.get('messageId', '')})")
+        return 0
+    print(f"botmux send {result.get('outcome')}: {result.get('code', '')} {result.get('message', '')}", file=sys.stderr)
+    return 1
+
+
+def run_tool(request):
+    result = call("session_tool", {"request": request})
+    if result.get("outcome") != "completed":
+        print(f"botmux {request['tool']} {result.get('outcome')}: {result.get('code', '')} {result.get('message', '')}", file=sys.stderr)
+        return 1
+    stdout = result.get("stdout", "")
+    saved = []
+    for att in result.get("attachments") or []:
+        QUOTED_DIR.mkdir(parents=True, exist_ok=True)
+        name = re.sub(r"[^A-Za-z0-9._-]", "_", att.get("name", "attachment")).lstrip(".") or "attachment"
+        dest = QUOTED_DIR / name
+        dest.write_bytes(base64.b64decode(att.get("dataBase64", "")))
+        placeholder = att.get("placeholder")
+        if placeholder:
+            stdout = stdout.replace(placeholder, str(dest))
+        saved.append(str(dest))
+    sys.stdout.write(stdout)
+    sys.stderr.write(result.get("stderr", ""))
+    for path in saved:
+        print(f"[attachment saved: {path}]")
+    return int(result.get("exitCode", 0))
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="botmux", description=__doc__.splitlines()[1])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    send = sub.add_parser("send", help="send a message to the current topic")
+    send.add_argument("text", nargs="?")
+    send.add_argument("--images", action="append", default=[], help="image path(s); repeat or comma-separate")
+    send.add_argument("--mention", action="append", help="'requester', or a user id/email to @mention (repeatable)")
+    send.add_argument("--response-kind", choices=["progress", "auxiliary"], default="progress")
+
+    hist = sub.add_parser("history", help="read recent messages")
+    hist.add_argument("--limit", type=int)
+    hist.add_argument("--scope", choices=["session", "thread", "chat", "ambient"])
+    hist.add_argument("--with-card-json", action="store_true")
+
+    quoted = sub.add_parser("quoted", help="read a quoted message and its attachments")
+    quoted.add_argument("message_id")
+    quoted.add_argument("--raw", action="store_true")
+
+    bots = sub.add_parser("bots", help="bots in this chat")
+    bots.add_argument("action", choices=["list"])
+
+    skill = sub.add_parser("skill", help="botmux built-in skills")
+    skill.add_argument("action", choices=["list", "show", "read", "resources"])
+    skill.add_argument("name", nargs="?")
+    skill.add_argument("path", nargs="?")
+
+    sch = sub.add_parser("schedule", help="scheduled tasks in this chat")
+    sch.add_argument("action", choices=["list", "add", "update", "remove", "pause", "resume", "run"])
+    sch.add_argument("task_id", nargs="?")
+    sch.add_argument("--schedule")
+    sch.add_argument("--prompt")
+    sch.add_argument("--name")
+    sch.add_argument("--position", choices=["top-level", "topic", "new-topic"])
+    sch.add_argument("--follow-active", action="store_true")
+    sch.add_argument("--topic-title")
+    sch.add_argument("--silent", action="store_true")
+    sch.add_argument("--model")
+    sch.add_argument("--reasoning-effort", choices=["low", "medium", "high", "xhigh", "max", "ultra"])
+    sch.add_argument("--calendar")
+    sch.add_argument("--clear-calendar", action="store_true")
+    sch.add_argument("--calendar-day-type", choices=["workday", "restday"])
+
+    a = ap.parse_args(argv)
+    if a.cmd == "send":
+        return cmd_send(a)
+    if a.cmd == "history":
+        req = {"tool": "history"}
+        if a.limit is not None:
+            req["limit"] = a.limit
+        if a.scope:
+            req["scope"] = a.scope
+        if a.with_card_json:
+            req["withCardJson"] = True
+        return run_tool(req)
+    if a.cmd == "quoted":
+        return run_tool({"tool": "quoted", "messageId": a.message_id, **({"raw": True} if a.raw else {})})
+    if a.cmd == "bots":
+        return run_tool({"tool": "bots.list"})
+    if a.cmd == "skill":
+        if a.action == "list":
+            return run_tool({"tool": "skill.list"})
+        if not a.name:
+            die(f"skill {a.action} needs a skill name")
+        if a.action == "read":
+            if not a.path:
+                die("skill read needs a resource path")
+            return run_tool({"tool": "skill.read", "name": a.name, "path": a.path})
+        return run_tool({"tool": f"skill.{a.action}", "name": a.name})
+    if a.action == "list":
+        return run_tool({"tool": "schedule.list"})
+    if a.action == "add":
+        if not a.schedule or not a.prompt:
+            die("schedule add needs --schedule and --prompt")
+        req = {"tool": "schedule.add", "schedule": a.schedule, "prompt": a.prompt}
+        for key, value in (("name", a.name), ("position", a.position), ("topicTitle", a.topic_title),
+                           ("model", a.model), ("reasoningEffort", a.reasoning_effort),
+                           ("calendar", a.calendar), ("calendarDayType", a.calendar_day_type)):
+            if value:
+                req[key] = value
+        if a.follow_active:
+            req["followActive"] = True
+        if a.silent:
+            req["silent"] = True
+        return run_tool(req)
+    if not a.task_id:
+        die(f"schedule {a.action} needs a task id")
+    req = {"tool": f"schedule.{a.action}", "taskId": a.task_id}
+    if a.action == "update":
+        if a.prompt:
+            req["prompt"] = a.prompt
+        if a.clear_calendar:
+            req["calendar"] = None
+        elif a.calendar:
+            req["calendar"] = a.calendar
+        if a.calendar_day_type:
+            req["calendarDayType"] = a.calendar_day_type
+    return run_tool(req)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

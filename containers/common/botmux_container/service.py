@@ -19,6 +19,7 @@ from typing import Any, Awaitable, Callable, Optional, Protocol
 
 from .eventlog import TURN_ID_RE, EventLog
 from .repo import TokenFetcher, ensure_cloned
+from .tools import ToolBridge
 
 log = logging.getLogger("botmux_container")
 
@@ -71,6 +72,8 @@ class Service:
         self._on_task_start = on_task_start
         self._on_task_end = on_task_end
         self._tasks: dict[str, asyncio.Task] = {}
+        self._emitters: dict[str, Emit] = {}
+        self.tools = ToolBridge(self._emitters.get)
 
     # ── paths ────────────────────────────────────────────────────────────
     @property
@@ -105,6 +108,7 @@ class Service:
             "poll": self._poll,
             "cancel_turn": self._cancel_turn,
             "status": self._status,
+            "tool_result": self._tool_result,
         }.get(op)
         if handler is None:
             return _error("unsupported_op", f"unsupported op: {op}")
@@ -213,6 +217,7 @@ class Service:
             if event.get("type") in ("final", "failure"):
                 finished = True
 
+        self._emitters[req.turn_id] = emit
         try:
             await self.driver.run(req, emit)
             if not finished:
@@ -226,6 +231,7 @@ class Service:
             emit({"type": "failure", "code": "driver_error", "message": str(e)[:2000],
                   "status": "failed", "retryable": False})
         finally:
+            self._emitters.pop(req.turn_id, None)
             elog.mark_done()
             self._tasks.pop(req.turn_id, None)
             self._on_task_end(token)
@@ -271,6 +277,12 @@ class Service:
             except ValueError:
                 thread_id = None
         return {"activeTurnId": self._active_turn_id(), "lastThreadId": thread_id}
+
+    async def _tool_result(self, p: dict[str, Any], _ctx: dict[str, Any]) -> dict[str, Any]:
+        turn_id, operation_id = p.get("turnId"), p.get("operationId")
+        if not isinstance(turn_id, str) or not isinstance(operation_id, str) or "result" not in p:
+            raise OpError("bad_request", "turnId, operationId and result are required")
+        return {"resolved": self.tools.resolve(turn_id, operation_id, p["result"])}
 
     def _active_turn_id(self) -> Optional[str]:
         for turn_id, task in self._tasks.items():

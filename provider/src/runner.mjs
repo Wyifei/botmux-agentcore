@@ -11,7 +11,11 @@ import { defaultAttachmentsRoot, extractAttachments } from './attachments.mjs';
 export const PROTOCOL = 'botmux.remote-runner';
 export const VERSION = 1;
 export const PROVIDER = 'agentcore';
-export const CAPABILITIES = ['start', 'resume', 'turn', 'cancel', 'detach', 'reattach', 'status'];
+export const CAPABILITIES = [
+  'start', 'resume', 'turn', 'cancel', 'detach', 'reattach', 'status',
+  // The in-container `botmux` shim (send / history / quoted / bots / skill / schedule).
+  'outbound_message', 'outbound_message_explicit_mention', 'session_tool', 'session_tool_schedule',
+];
 
 const ERROR_CODE_RE = /^[a-z][a-z0-9._-]{0,127}$/;
 const MAX_MESSAGE = 2000;
@@ -156,6 +160,9 @@ export class Runner {
         case 'cancel': return await this.cancel(command);
         case 'detach': return await this.detach(command);
         case 'reattach': return this.reattach(command);
+        case 'outbound_message_result':
+        case 'session_tool_result':
+          return await this.forwardToolResult(command);
         case 'status':
           this.emit({ type: 'status', requestId: command.requestId, status: this.status,
             ...(this.state ? { state: this.state } : {}) });
@@ -379,6 +386,20 @@ export class Runner {
       this.fail(null, event.code, event.message, { turnId, status, retryable: event.retryable === true });
       return true;
     }
+    if (event.type === 'outbound' && event.message) {
+      this.emit({
+        type: 'outbound_message', operationId: event.operationId, turnId, generation: this.state.generation,
+        ...event.message,
+      });
+      return false;
+    }
+    if (event.type === 'session_tool' && event.request) {
+      this.emit({
+        type: 'session_tool', operationId: event.operationId, turnId, generation: this.state.generation,
+        request: event.request,
+      });
+      return false;
+    }
     const text = progressText(event);
     if (text) this.emit({ type: 'progress', turnId, content: text });
     return false;
@@ -405,6 +426,19 @@ export class Runner {
         ...(this.reasoningEffort ? { reasoningEffort: this.reasoningEffort } : {}),
       },
     };
+  }
+
+  /** botmux's answer to a shim request: hand it to the waiting `botmux` command. */
+  async forwardToolResult(command) {
+    if (!this.state) return;
+    try {
+      await this.client.invoke(this.target, {
+        op: 'tool_result', turnId: command.turnId, operationId: command.operationId, result: command.result,
+      });
+    } catch (error) {
+      // The shim times out and reports `unknown`; the turn itself continues.
+      this.log(`tool_result ${command.operationId} not delivered: ${error?.message ?? error}`);
+    }
   }
 
   async cancel(command) {

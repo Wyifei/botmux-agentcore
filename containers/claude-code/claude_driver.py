@@ -35,10 +35,12 @@ EFFORTS = {"low", "medium", "high", "xhigh", "max"}
 # (exit 127) and talks about it instead of answering.
 REMOTE_DELIVERY_NOTE = (
     "You are running remotely as a botmux Remote Runner agent on Amazon Bedrock AgentCore. "
-    "Your final response for each turn is delivered to the user's chat automatically. "
-    "The `botmux` CLI is NOT available in this environment: never run `botmux` commands "
-    "(send, history, ask, schedule, …) and ignore any instruction that asks you to deliver "
-    "replies through them. Do not mention this delivery mechanism to the user; just answer. "
+    "Your final response for each turn is delivered to the user's chat automatically, so do not "
+    "send it with `botmux send`. A remote `botmux` command is available for everything else: "
+    "`botmux send` for progress updates or images (`--images`, up to 4) and @mentions, "
+    "`botmux history`, `botmux quoted <om_id>`, `botmux bots list`, `botmux skill ...` and "
+    "`botmux schedule ...`. Other botmux commands (ask, handoff, workflow, rename) are not "
+    "available remotely. "
     "Files under /mnt/workspace (your working directory is /mnt/workspace/project) are kept "
     "on a persistent volume across turns and instance restarts; anything outside it may not be. "
     "If /mnt/workspace/project is a git checkout, it was cloned read-only: you cannot `git push`. "
@@ -98,6 +100,8 @@ class ClaudeDriver:
         if config_dir:
             Path(config_dir).mkdir(parents=True, exist_ok=True)
         env: dict[str, str] = dict(CLI_TELEMETRY_ENV)
+        # The in-container `botmux` shim addresses the turn it runs in.
+        env["BOTMUX_TURN_ID"] = req.turn_id
         user_id = req.caller.get("unionId") or req.caller.get("openId")
         if isinstance(user_id, str):
             # Coding Agent Insights groups the CLI's native usage by user.

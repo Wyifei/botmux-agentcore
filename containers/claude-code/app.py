@@ -1,6 +1,7 @@
 """AgentCore Runtime entrypoint for the Claude Code container."""
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 from pathlib import Path
@@ -20,7 +21,16 @@ logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
 
 WORKSPACE = Path(os.environ.get("BOTMUX_WORKSPACE", "/mnt/workspace"))
 
-app = BedrockAgentCoreApp()
+@contextlib.asynccontextmanager
+async def lifespan(_app):
+    await service.tools.start()
+    try:
+        yield
+    finally:
+        await service.tools.stop()
+
+
+app = BedrockAgentCoreApp(lifespan=lifespan)
 
 
 def _turn_start(req: TurnRequest):
