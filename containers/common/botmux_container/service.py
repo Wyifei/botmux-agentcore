@@ -1,0 +1,307 @@
+"""The `/invocations` op dispatcher shared by every agent container.
+
+Ops (see docs/container-api.md): hello, start_turn, poll, cancel_turn, status.
+A turn runs as a background asyncio task; its events go to the per-turn
+EventLog on the session workspace, and the provider pulls them with `poll`.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import logging
+import re
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Optional, Protocol
+
+from .eventlog import TURN_ID_RE, EventLog
+
+log = logging.getLogger("botmux_container")
+
+SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+ATTACHMENT_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
+
+Emit = Callable[[dict[str, Any]], None]
+
+
+@dataclass
+class TurnRequest:
+    turn_id: str
+    prompt: str
+    resume_thread_id: Optional[str] = None
+    model: Optional[str] = None
+    reasoning_effort: Optional[str] = None
+    attachments: list[Path] = field(default_factory=list)
+    caller: dict[str, Any] = field(default_factory=dict)
+    runtime_session_id: Optional[str] = None
+
+
+class TurnDriver(Protocol):
+    agent_kind: str
+
+    def cli_version(self) -> str: ...
+
+    async def run(self, req: TurnRequest, emit: Emit) -> None:
+        """Run one turn. Must emit exactly one `final` or raise."""
+
+
+class OpError(Exception):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+class Service:
+    def __init__(
+        self,
+        workspace: Path,
+        driver: TurnDriver,
+        on_task_start: Callable[["TurnRequest"], Any] = lambda _req: None,
+        on_task_end: Callable[[Any], None] = lambda _token: None,
+    ):
+        self.workspace = workspace
+        self.driver = driver
+        self.boot_id = uuid.uuid4().hex
+        self._on_task_start = on_task_start
+        self._on_task_end = on_task_end
+        self._tasks: dict[str, asyncio.Task] = {}
+
+    # ── paths ────────────────────────────────────────────────────────────
+    @property
+    def _meta_dir(self) -> Path:
+        return self.workspace / ".botmux"
+
+    @property
+    def _marker(self) -> Path:
+        return self._meta_dir / "session.json"
+
+    @property
+    def _turns_root(self) -> Path:
+        return self._meta_dir / "turns"
+
+    @property
+    def _thread_file(self) -> Path:
+        return self._meta_dir / "thread.json"
+
+    # ── dispatch ─────────────────────────────────────────────────────────
+    async def handle(self, payload: Any, runtime_session_id: Optional[str] = None) -> dict[str, Any]:
+        if not isinstance(payload, dict) or not isinstance(payload.get("op"), str):
+            return _error("bad_request", "payload must be an object with a string `op`")
+        op = payload["op"]
+        handler: Optional[Callable[..., Awaitable[dict[str, Any]]]] = {
+            "hello": self._hello,
+            "start_turn": self._start_turn,
+            "poll": self._poll,
+            "cancel_turn": self._cancel_turn,
+            "status": self._status,
+        }.get(op)
+        if handler is None:
+            return _error("unsupported_op", f"unsupported op: {op}")
+        try:
+            result = await handler(payload, runtime_session_id)
+        except OpError as e:
+            return _error(e.code, e.message)
+        except Exception as e:  # noqa: BLE001 - the caller needs a structured error, not a 500
+            log.exception("op %s failed", op)
+            return _error("internal_error", f"{type(e).__name__}: {e}"[:2000])
+        return {"ok": True, "bootId": self.boot_id, **result}
+
+    # ── ops ──────────────────────────────────────────────────────────────
+    async def _hello(self, p: dict[str, Any], _sid: Optional[str]) -> dict[str, Any]:
+        botmux_session_id = p.get("botmuxSessionId")
+        if not isinstance(botmux_session_id, str) or not SESSION_ID_RE.match(botmux_session_id):
+            raise OpError("bad_request", "botmuxSessionId is required")
+        expect_existing = p.get("expectExisting") is True
+        workspace_state = self._check_marker(botmux_session_id, expect_existing)
+        return {
+            "agentKind": self.driver.agent_kind,
+            "cliVersion": self.driver.cli_version(),
+            "workspace": workspace_state,
+        }
+
+    def _check_marker(self, botmux_session_id: str, expect_existing: bool) -> str:
+        if self._marker.exists():
+            try:
+                recorded = json.loads(self._marker.read_text(encoding="utf-8")).get("botmuxSessionId")
+            except ValueError:
+                recorded = None
+            return "matched" if recorded == botmux_session_id else "lost"
+        if expect_existing:
+            # A resume found an empty volume: never adopt it as the old session.
+            return "lost"
+        self._meta_dir.mkdir(parents=True, exist_ok=True)
+        tmp = self._marker.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"botmuxSessionId": botmux_session_id, "createdAt": time.time()}), encoding="utf-8")
+        tmp.replace(self._marker)
+        return "created"
+
+    async def _start_turn(self, p: dict[str, Any], runtime_session_id: Optional[str]) -> dict[str, Any]:
+        turn_id = p.get("turnId")
+        prompt = p.get("prompt")
+        if not isinstance(turn_id, str) or not TURN_ID_RE.match(turn_id):
+            raise OpError("bad_request", "turnId is invalid")
+        if not isinstance(prompt, str) or not prompt:
+            raise OpError("bad_request", "prompt is required")
+        if not self._marker.exists():
+            raise OpError("workspace_not_initialized", "call hello before start_turn")
+        # Validate everything before any state is written, so a rejected
+        # request never leaves a turn directory without a running task.
+        attachments = _decode_attachments(p.get("attachments"))
+        elog = EventLog(self._turns_root, turn_id)
+        if elog.exists():
+            # Idempotent re-submission (provider retry after a lost response).
+            return {"accepted": True, "duplicate": True}
+        active = self._active_turn_id()
+        if active is not None:
+            raise OpError("busy", f"turn {active} is still running")
+        self._turns_root.mkdir(parents=True, exist_ok=True)
+        elog.create()
+        req = TurnRequest(
+            turn_id=turn_id,
+            prompt=prompt,
+            resume_thread_id=_opt_str(p.get("resumeThreadId")),
+            model=_opt_str(p.get("model")),
+            reasoning_effort=_opt_str(p.get("reasoningEffort")),
+            attachments=self._write_attachments(turn_id, attachments),
+            caller=p.get("caller") if isinstance(p.get("caller"), dict) else {},
+            runtime_session_id=runtime_session_id,
+        )
+        self._tasks[turn_id] = asyncio.create_task(self._run_turn(req, elog))
+        return {"accepted": True, "duplicate": False}
+
+    def _write_attachments(self, turn_id: str, attachments: list[tuple[str, bytes]]) -> list[Path]:
+        if not attachments:
+            return []
+        target = self._meta_dir / "attachments" / turn_id
+        target.mkdir(parents=True, exist_ok=True)
+        out: list[Path] = []
+        for name, blob in attachments:
+            path = target / name
+            path.write_bytes(blob)
+            out.append(path)
+        return out
+
+    async def _run_turn(self, req: TurnRequest, elog: EventLog) -> None:
+        # Runs inside the turn's own task, so context set here (e.g. OTel
+        # baggage) scopes to this turn only.
+        token = self._on_task_start(req)
+        finished = False
+
+        def emit(event: dict[str, Any]) -> None:
+            nonlocal finished
+            if finished:
+                return
+            if event.get("type") == "thread" and isinstance(event.get("threadId"), str):
+                self._thread_file.write_text(json.dumps({"threadId": event["threadId"]}), encoding="utf-8")
+            elog.append(event)
+            if event.get("type") in ("final", "failure"):
+                finished = True
+
+        try:
+            await self.driver.run(req, emit)
+            if not finished:
+                emit({"type": "failure", "code": "no_final", "message": "driver ended without a final event",
+                      "status": "failed", "retryable": False})
+        except asyncio.CancelledError:
+            emit({"type": "failure", "code": "cancelled", "message": "turn cancelled",
+                  "status": "cancelled", "retryable": False})
+        except Exception as e:  # noqa: BLE001 - every driver failure must reach the poller
+            log.exception("turn %s failed", req.turn_id)
+            emit({"type": "failure", "code": "driver_error", "message": str(e)[:2000],
+                  "status": "failed", "retryable": False})
+        finally:
+            elog.mark_done()
+            self._tasks.pop(req.turn_id, None)
+            self._on_task_end(token)
+
+    async def _poll(self, p: dict[str, Any], _sid: Optional[str]) -> dict[str, Any]:
+        turn_id = p.get("turnId")
+        since = p.get("sinceSeq", 0)
+        if not isinstance(turn_id, str) or not TURN_ID_RE.match(turn_id):
+            raise OpError("bad_request", "turnId is invalid")
+        if not isinstance(since, int) or since < 0:
+            raise OpError("bad_request", "sinceSeq must be a non-negative integer")
+        elog = EventLog(self._turns_root, turn_id)
+        if not elog.exists():
+            raise OpError("unknown_turn", f"turn {turn_id} does not exist")
+        if not elog.is_done() and turn_id not in self._tasks:
+            # The turn was running in a previous container process (instance
+            # replaced or restarted). Its outcome is unknown, never success.
+            elog.append({"type": "failure", "code": "instance_restarted",
+                         "message": "the instance running this turn was replaced",
+                         "status": "ambiguous", "retryable": False})
+            elog.mark_done()
+        events = elog.read_since(since)
+        done = elog.is_done() and (not events or events[-1]["seq"] >= _done_seq(elog))
+        return {"events": events, "done": done}
+
+    async def _cancel_turn(self, p: dict[str, Any], _sid: Optional[str]) -> dict[str, Any]:
+        turn_id = p.get("turnId")
+        task = self._tasks.get(turn_id) if isinstance(turn_id, str) else None
+        if task is None:
+            return {"cancelled": False}
+        task.cancel()
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=10)
+        except (asyncio.CancelledError, asyncio.TimeoutError):
+            pass
+        return {"cancelled": True}
+
+    async def _status(self, _p: dict[str, Any], _sid: Optional[str]) -> dict[str, Any]:
+        thread_id = None
+        if self._thread_file.exists():
+            try:
+                thread_id = json.loads(self._thread_file.read_text(encoding="utf-8")).get("threadId")
+            except ValueError:
+                thread_id = None
+        return {"activeTurnId": self._active_turn_id(), "lastThreadId": thread_id}
+
+    def _active_turn_id(self) -> Optional[str]:
+        for turn_id, task in self._tasks.items():
+            if not task.done():
+                return turn_id
+        return None
+
+
+def _decode_attachments(raw: Any) -> list[tuple[str, bytes]]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise OpError("bad_request", "attachments must be a list")
+    out: list[tuple[str, bytes]] = []
+    total = 0
+    for item in raw:
+        name = item.get("name") if isinstance(item, dict) else None
+        data = item.get("dataBase64") if isinstance(item, dict) else None
+        if not isinstance(name, str) or not ATTACHMENT_NAME_RE.match(name) or name.startswith(".") \
+                or not isinstance(data, str):
+            raise OpError("bad_request", "attachment needs a safe name and dataBase64")
+        try:
+            blob = base64.b64decode(data, validate=True)
+        except ValueError as e:
+            raise OpError("bad_request", "attachment dataBase64 is not valid base64") from e
+        total += len(blob)
+        if total > MAX_ATTACHMENT_BYTES:
+            raise OpError("bad_request", "attachments exceed the size limit")
+        out.append((name, blob))
+    return out
+
+
+def _done_seq(elog: EventLog) -> int:
+    try:
+        return int(elog.done_path.read_text(encoding="utf-8") or 0)
+    except (OSError, ValueError):
+        return 0
+
+
+def _opt_str(value: Any) -> Optional[str]:
+    return value if isinstance(value, str) and value else None
+
+
+def _error(code: str, message: str) -> dict[str, Any]:
+    return {"ok": False, "error": {"code": code, "message": message}}

@@ -1,0 +1,64 @@
+# In-container collector for the coding CLI's NATIVE telemetry (metrics + log
+# events). The CLI emits unsigned OTLP to 127.0.0.1:4318; this collector signs
+# with the runtime execution role and forwards to CloudWatch. It is separate
+# from the ADOT pipeline in the Python app, which AgentCore configures to send
+# OpenInference spans straight to the runtime log group (used by Evaluations).
+extensions:
+  health_check:
+    endpoint: 127.0.0.1:13133
+  sigv4auth/metrics:
+    region: "${env:AWS_REGION}"
+    service: "monitoring"
+
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:4318
+
+processors:
+  batch/logs:
+    timeout: 5s
+  batch/metrics:
+    timeout: 60s
+  # Coding Agent Insights groups usage by user.email; copy an email-shaped
+  # user.id when the caller did not supply one. Nothing is invented.
+  transform/insights:
+    error_mode: ignore
+    metric_statements:
+      - context: resource
+        statements:
+          - 'set(attributes["user.email"], attributes["user.id"]) where attributes["user.email"] == nil and attributes["user.id"] != nil and IsMatch(attributes["user.id"], "^[^@ ]+@[^@ ]+$")'
+
+exporters:
+  awscloudwatchlogs:
+    region: "${env:AWS_REGION}"
+    log_group_name: "/botmux-agentcore/coding-agent-telemetry"
+    log_stream_name: "${env:BOTMUX_AGENT_KIND}"
+  awsemf:
+    region: "${env:AWS_REGION}"
+    namespace: "botmux-agentcore/CodingAgents"
+    log_group_name: "/botmux-agentcore/coding-agent-metrics"
+    log_stream_name: "${env:BOTMUX_AGENT_KIND}"
+    resource_to_telemetry_conversion:
+      enabled: true
+  # CloudWatch native OTLP metrics, shown under GenAI Observability > Coding Agent Insights.
+  otlphttp/cloudwatch-metrics:
+    metrics_endpoint: "https://monitoring.${env:AWS_REGION}.amazonaws.com/v1/metrics"
+    auth:
+      authenticator: sigv4auth/metrics
+
+service:
+  extensions: [health_check, sigv4auth/metrics]
+  pipelines:
+    logs:
+      receivers: [otlp]
+      processors: [batch/logs]
+      exporters: [awscloudwatchlogs]
+    metrics:
+      receivers: [otlp]
+      processors: [transform/insights, batch/metrics]
+      exporters: [awsemf, otlphttp/cloudwatch-metrics]
+  telemetry:
+    logs:
+      level: warn

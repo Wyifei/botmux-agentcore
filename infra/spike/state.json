@@ -1,0 +1,33 @@
+{
+  "region": "ap-southeast-1",
+  "account": "870414140965",
+  "tag": "project=botmux-agentcore",
+  "vpc": "vpc-06bbb6d62a2b106b2",
+  "publicSubnet": "subnet-02b4e0d46d768b05a",
+  "privateSubnets": [
+    "subnet-07102992fe10cfe4d",
+    "subnet-0c09cb8d6eb37e417"
+  ],
+  "igw": "igw-0c7ca1e2c3b4fb36d",
+  "eipAlloc": "eipalloc-0015cf03e8594b98a",
+  "nat": "nat-0f8c4a6e310fed06b",
+  "rtPublic": "rtb-07553a87d4c3ec523",
+  "rtPrivate": "rtb-0cf99acfea9f669b0",
+  "sg": "sg-0d3878698c75ef215",
+  "s3Endpoint": "vpce-0af6c76a00b351d39",
+  "operatorRole": "arn:aws:iam::870414140965:role/BotmuxAgentCoreCapacityProviderOperatorRole",
+  "instanceRole": "AmazonBedrockAgentCoreCapacityProviderDefaultInstanceRole-botmux",
+  "instanceProfile": "AmazonBedrockAgentCoreCapacityProviderDefaultInstanceRole-botmux",
+  "execRole": "BotmuxAgentCoreClaudeExecRole",
+  "ecrRepo": "botmux-agentcore/claude-code",
+  "capacityProviderId": "botmux_spike-FSTdy5B7Se",
+  "runtimeArn": "arn:aws:bedrock-agentcore:ap-southeast-1:870414140965:runtime/botmux_claude_spike-w0pPXK7ST4",
+  "runtimeId": "botmux_claude_spike-w0pPXK7ST4",
+  "sessions": [
+    "bmx-spike-s1-1792995318-0000000000000000 (deleted)",
+    "bmx-spike-s2-1792995660-0000000000000000"
+  ],
+  "capacityProviderIdIdle": "botmux_spike_idle-Ga168yKsPz",
+  "runtimeArnIdle": "arn:aws:bedrock-agentcore:ap-southeast-1:870414140965:runtime/botmux_claude_spike_idle-QiZbstC2SB",
+  "runtimeIdIdle": "botmux_claude_spike_idle-QiZbstC2SB"
+}

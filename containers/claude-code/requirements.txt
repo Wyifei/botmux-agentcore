@@ -1,0 +1,4 @@
+claude-agent-sdk==0.2.174
+bedrock-agentcore==1.25.0
+openinference-instrumentation-claude-agent-sdk==0.1.22
+aws-opentelemetry-distro==0.21.0

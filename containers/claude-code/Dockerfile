@@ -1,0 +1,40 @@
+# Build from containers/:  docker build --platform linux/arm64 -f claude-code/Dockerfile -t <repo>:<tag> .
+FROM public.ecr.aws/docker/library/python:3.12-slim-bookworm
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git ca-certificates curl ripgrep \
+    && rm -rf /var/lib/apt/lists/*
+
+# Collector for the CLI's native telemetry (Coding Agent Insights), pinned.
+ARG OTELCOL_VERSION=0.116.1
+RUN curl -fsSL -o /tmp/otelcol.tar.gz \
+      "https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v${OTELCOL_VERSION}/otelcol-contrib_${OTELCOL_VERSION}_linux_arm64.tar.gz" \
+    && tar -xzf /tmp/otelcol.tar.gz -C /usr/local/bin otelcol-contrib \
+    && rm /tmp/otelcol.tar.gz
+
+WORKDIR /app
+COPY claude-code/requirements.txt /app/requirements.txt
+RUN pip install --no-cache-dir -r /app/requirements.txt
+
+COPY common/botmux_container /app/botmux_container
+COPY common/otel-collector-config.yaml common/entrypoint.sh /app/
+COPY claude-code/app.py claude-code/claude_driver.py /app/
+RUN chmod +x /app/entrypoint.sh
+
+ENV CLAUDE_CODE_USE_BEDROCK=1 \
+    DISABLE_AUTOUPDATER=1 \
+    BOTMUX_WORKSPACE=/mnt/workspace \
+    CLAUDE_CONFIG_DIR=/mnt/workspace/.claude \
+    HOME=/root \
+    PYTHONUNBUFFERED=1 \
+    IS_SANDBOX=1 \
+    BOTMUX_AGENT_KIND=claude-code \
+    DOCKER_CONTAINER=1
+# DOCKER_CONTAINER makes BedrockAgentCoreApp bind 0.0.0.0 even where /.dockerenv is absent.
+# IS_SANDBOX lets Claude Code use bypassPermissions as root: on AgentCore
+# Instances that root has no Linux capabilities, and the session's EC2
+# instance is the isolation boundary (docs/spike-results.md, S6).
+
+EXPOSE 8080
+ENTRYPOINT ["/app/entrypoint.sh"]
+CMD ["opentelemetry-instrument", "python", "app.py"]
