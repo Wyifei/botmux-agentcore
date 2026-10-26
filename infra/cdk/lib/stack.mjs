@@ -241,6 +241,12 @@ export class BotmuxAgentCoreStack extends Stack {
     });
 
     executionRole.addToPolicy(new iam.PolicyStatement({
+      // The service installs approved SKILL records into Claude Code before each turn.
+      sid: 'RegistrySkillSync',
+      actions: ['agent-registry:ListDiscoverableRegistryRecords', 'agent-registry:BatchGetDiscoverableRegistryRecord'],
+      resources: [registry.attrRegistryArn],
+    }));
+    executionRole.addToPolicy(new iam.PolicyStatement({
       sid: 'InvokeGateway', actions: ['bedrock-agentcore:InvokeGateway'], resources: [gateway.attrGatewayArn],
     }));
     executionRole.addToPolicy(new iam.PolicyStatement({
@@ -298,6 +304,7 @@ export class BotmuxAgentCoreStack extends Stack {
         BOTMUX_TELEMETRY_LOG_GROUP: telemetryLogGroup.logGroupName,
         BOTMUX_METRICS_LOG_GROUP: metricsLogGroup.logGroupName,
         BOTMUX_GATEWAY_URL: gateway.attrGatewayUrl,
+        BOTMUX_REGISTRY_ID: registry.attrRegistryId,
         BOTMUX_GIT_CLONE_PROVIDER: c.githubPatProviderArn.split('/').pop(),
       },
     });

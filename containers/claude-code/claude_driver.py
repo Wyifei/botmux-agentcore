@@ -6,9 +6,12 @@ AGENT span with TOOL children, which AgentCore Evaluations reads.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from pathlib import Path
+
+import boto3
 from typing import Any
 
 from claude_agent_sdk import (
@@ -24,6 +27,7 @@ from claude_agent_sdk import (
 )
 
 from botmux_container import Emit, TurnRequest
+from botmux_container.skills import sync_skills
 
 MAX_TOOL_TEXT = 4000
 EFFORTS = {"low", "medium", "high", "xhigh", "max"}
@@ -148,7 +152,21 @@ class ClaudeDriver:
         # files the service materialized under /mnt/workspace/.botmux.
         return req.prompt
 
+    async def _sync_skills(self, emit: Emit) -> None:
+        config_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+        registry_id = os.environ.get("BOTMUX_REGISTRY_ID", "")
+        if not config_dir or not registry_id:
+            return
+        summary = await asyncio.to_thread(
+            sync_skills, Path(config_dir), self.workspace / ".botmux", registry_id,
+            lambda: boto3.client("agent-registry", region_name=os.environ.get("AWS_REGION")),
+        )
+        changes = [f"+{n}" for n in summary["installed"]] + [f"-{n}" for n in summary["removed"]]
+        if changes:
+            emit({"type": "progress", "text": f"📚 Registry skills: {' '.join(changes)}"})
+
     async def run(self, req: TurnRequest, emit: Emit) -> None:
+        await self._sync_skills(emit)
         async for msg in query(prompt=self._prompt(req), options=self._options(req)):
             if isinstance(msg, SystemMessage):
                 if msg.subtype == "init" and isinstance(msg.data.get("session_id"), str):
