@@ -243,8 +243,10 @@ export class BotmuxAgentCoreStack extends Stack {
     executionRole.addToPolicy(new iam.PolicyStatement({
       // The service installs approved SKILL records into Claude Code before each turn.
       sid: 'RegistrySkillSync',
-      actions: ['agent-registry:ListDiscoverableRegistryRecords', 'agent-registry:BatchGetDiscoverableRegistryRecord'],
-      resources: [registry.attrRegistryArn],
+      // BatchGetDiscoverableRegistryRecord has no IAM action of its own: each
+      // requested record is authorized against GetDiscoverableRegistryRecord.
+      actions: ['agent-registry:ListDiscoverableRegistryRecords', 'agent-registry:GetDiscoverableRegistryRecord'],
+      resources: [registry.attrRegistryArn, `${registry.attrRegistryArn}/record/*`],
     }));
     executionRole.addToPolicy(new iam.PolicyStatement({
       sid: 'InvokeGateway', actions: ['bedrock-agentcore:InvokeGateway'], resources: [gateway.attrGatewayArn],

@@ -73,7 +73,12 @@ const sessionId = `e2e-${randomUUID()}`;
 await request('hello', { sessionId, requiredCapabilities: ['start', 'resume', 'turn', 'cancel', 'detach', 'reattach', 'status'] }, e => e.type === 'hello');
 const ready = await request('start', { sessionId, cwd: '/tmp' }, e => e.type === 'ready', 300_000);
 console.log(`  state: gen=${ready.state.generation} ${ready.state.remoteSessionId}`);
-if (process.env.E2E_SCENARIO === 'tools') {
+if (process.env.E2E_SCENARIO === 'repo') {
+  await turn('turn-1', 'Answer briefly, read-only (do not create branches, commits or PRs): '
+    + '1) Is /mnt/workspace/project a git checkout? Give `git remote get-url origin` and the top-level file list. '
+    + '2) Which skills do you have available? Is github-pr-via-gateway among them? '
+    + '3) Using a github___ MCP tool, list the branches of the origin repository.');
+} else if (process.env.E2E_SCENARIO === 'tools') {
   await turn('turn-1', 'Run `botmux send "e2e progress from the shim"` and then `botmux history --limit 3`, and report any warnings they print. '
     + 'Then call the registry search tool with the query "skill" and say how many records it found. List the exact names of your MCP tools that contain "registry" or "github".');
 } else {
