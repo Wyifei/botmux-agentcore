@@ -163,7 +163,7 @@ test('turn acks busy, streams progress, records the thread and reports cumulativ
   const progress = h.of('progress').map(e => e.content).join('');
   assert.match(progress, /working/);
   assert.match(progress, /⏺ Bash\(\{"command": "ls"\}\)/);
-  assert.match(progress, /⎿ a\.txt/);
+  assert.match(progress, /└ a\.txt/);
   const finals = h.of('final');
   assert.equal(finals.length, 2);
   assert.equal(finals[0].state.agentThreadId, 'thread-1');

@@ -59,7 +59,7 @@ export function progressText(event) {
   if (event.type === 'tool') return `⏺ ${event.name}(${oneLine(event.input, 120)})\n`;
   if (event.type === 'tool_result') {
     const first = String(event.output ?? '').split('\n').find(line => line.trim()) ?? '';
-    return `  ⎿ ${oneLine(first, 160)}${event.isError ? ' (error)' : ''}\n`;
+    return `  └ ${oneLine(first, 160)}${event.isError ? ' (error)' : ''}\n`;
   }
   return '';
 }

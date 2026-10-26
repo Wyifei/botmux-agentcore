@@ -38,7 +38,9 @@ REMOTE_DELIVERY_NOTE = (
     "Your final response for each turn is delivered to the user's chat automatically. "
     "The `botmux` CLI is NOT available in this environment: never run `botmux` commands "
     "(send, history, ask, schedule, …) and ignore any instruction that asks you to deliver "
-    "replies through them. Do not mention this delivery mechanism to the user; just answer."
+    "replies through them. Do not mention this delivery mechanism to the user; just answer. "
+    "Files under /mnt/workspace (your working directory is /mnt/workspace/project) are kept "
+    "on a persistent volume across turns and instance restarts; anything outside it may not be."
 )
 
 # The CLI's native telemetry goes to the in-container collector only. These are
