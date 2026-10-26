@@ -192,4 +192,4 @@ def test_hello_clones_only_into_this_sessions_volume(tmp_path):
     lost, created = run(main())
     assert lost["workspace"] == "lost" and "repository" not in lost
     assert created["workspace"] == "created" and created["repository"]["status"] == "failed"
-    assert calls == ["botmux-github-clone"]
+    assert calls == ["botmux-github-pat"]

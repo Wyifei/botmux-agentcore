@@ -222,7 +222,7 @@ export class BotmuxAgentCoreStack extends Stack {
             providerArn: c.githubPatProviderArn,
             credentialLocation: 'HEADER',
             credentialParameterName: 'Authorization',
-            credentialPrefix: 'Bearer ',
+            credentialPrefix: 'Bearer', // the Gateway adds the separating space
           },
         },
       }],
@@ -244,19 +244,19 @@ export class BotmuxAgentCoreStack extends Stack {
       sid: 'InvokeGateway', actions: ['bedrock-agentcore:InvokeGateway'], resources: [gateway.attrGatewayArn],
     }));
     executionRole.addToPolicy(new iam.PolicyStatement({
-      // Read-only clone token, fetched with the workload access token the
-      // runtime mints per invocation (provider passes runtimeUserId).
+      // The same GitHub PAT, fetched for `git clone` with the workload access
+      // token the runtime mints per invocation (provider passes runtimeUserId).
       sid: 'GitCloneToken',
       actions: ['bedrock-agentcore:GetResourceApiKey'],
       resources: [
         `arn:aws:bedrock-agentcore:${this.region}:${this.account}:token-vault/default`,
         `arn:aws:bedrock-agentcore:${this.region}:${this.account}:workload-identity-directory/default`,
         `arn:aws:bedrock-agentcore:${this.region}:${this.account}:workload-identity-directory/default/workload-identity/*`,
-        c.githubCloneProviderArn,
+        c.githubPatProviderArn,
       ],
     }));
     executionRole.addToPolicy(new iam.PolicyStatement({
-      sid: 'GitCloneTokenSecret', actions: ['secretsmanager:GetSecretValue'], resources: [c.githubCloneSecretArn],
+      sid: 'GitCloneTokenSecret', actions: ['secretsmanager:GetSecretValue'], resources: [c.githubPatSecretArn],
     }));
 
     // ── compute ──────────────────────────────────────────────────────────
@@ -298,7 +298,7 @@ export class BotmuxAgentCoreStack extends Stack {
         BOTMUX_TELEMETRY_LOG_GROUP: telemetryLogGroup.logGroupName,
         BOTMUX_METRICS_LOG_GROUP: metricsLogGroup.logGroupName,
         BOTMUX_GATEWAY_URL: gateway.attrGatewayUrl,
-        BOTMUX_GIT_CLONE_PROVIDER: c.githubCloneProviderName,
+        BOTMUX_GIT_CLONE_PROVIDER: c.githubPatProviderArn.split('/').pop(),
       },
     });
     // The role's policies must exist before AgentCore validates image access.

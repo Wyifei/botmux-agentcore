@@ -65,7 +65,7 @@ async function turn(turnId, content) {
   await request('turn', { turnId, content, trustedCaller: { requestUserUnionId: 'on_e2e_user' } }, e => e.type === 'status' && e.status === 'busy');
   const terminal = await waitFor(e => e.turnId === turnId && (e.type === 'final' || e.type === 'failure'), 600_000);
   if (terminal.type === 'failure') throw new Error(`turn failed: ${terminal.code} ${terminal.message}`);
-  console.log(`  final: ${terminal.content.slice(0, 200)}`);
+  console.log(`  final: ${process.env.E2E_FULL ? terminal.content : terminal.content.slice(0, 200)}`);
   return terminal;
 }
 
@@ -74,8 +74,8 @@ await request('hello', { sessionId, requiredCapabilities: ['start', 'resume', 't
 const ready = await request('start', { sessionId, cwd: '/tmp' }, e => e.type === 'ready', 300_000);
 console.log(`  state: gen=${ready.state.generation} ${ready.state.remoteSessionId}`);
 if (process.env.E2E_SCENARIO === 'tools') {
-  await turn('turn-1', 'Run `botmux send "e2e progress from the shim"` and then `botmux history --limit 3`. '
-    + 'Then list the names of the MCP tools you have whose names contain "registry". Reply briefly.');
+  await turn('turn-1', 'Run `botmux send "e2e progress from the shim"` and then `botmux history --limit 3`, and report any warnings they print. '
+    + 'Then call the registry search tool with the query "skill" and say how many records it found. List the exact names of your MCP tools that contain "registry" or "github".');
 } else {
   await turn('turn-1', "Create a file named e2e.txt containing the word 'flamingo', then reply with one short sentence.");
   const second = await turn('turn-2', 'Which word did you write into the file? Answer in one word.');
