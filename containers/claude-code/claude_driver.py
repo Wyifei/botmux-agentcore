@@ -28,6 +28,19 @@ from botmux_container import Emit, TurnRequest
 MAX_TOOL_TEXT = 4000
 EFFORTS = {"low", "medium", "high", "xhigh", "max"}
 
+# botmux's prompt is written for a CLI running beside the daemon: it asks the
+# model to reply through the `botmux send` CLI. Here there is no daemon and no
+# such CLI; the final answer of each turn is delivered to the chat by the
+# remote-runner protocol. Without this note the model retries `botmux send`
+# (exit 127) and talks about it instead of answering.
+REMOTE_DELIVERY_NOTE = (
+    "You are running remotely as a botmux Remote Runner agent on Amazon Bedrock AgentCore. "
+    "Your final response for each turn is delivered to the user's chat automatically. "
+    "The `botmux` CLI is NOT available in this environment: never run `botmux` commands "
+    "(send, history, ask, schedule, …) and ignore any instruction that asks you to deliver "
+    "replies through them. Do not mention this delivery mechanism to the user; just answer."
+)
+
 # The CLI's native telemetry goes to the in-container collector only. These are
 # set on the CLI subprocess, never on the service: the service's own OTEL
 # environment belongs to AgentCore's ADOT pipeline (spans for Evaluations).
@@ -91,6 +104,7 @@ class ClaudeDriver:
         return ClaudeAgentOptions(
             model=req.model or self.default_model,
             permission_mode="bypassPermissions",
+            system_prompt={"type": "preset", "preset": "claude_code", "append": REMOTE_DELIVERY_NOTE},
             cwd=str(project),
             resume=req.resume_thread_id,
             env=env,
