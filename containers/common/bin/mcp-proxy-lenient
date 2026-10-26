@@ -1,0 +1,34 @@
+#!/opt/mcp-proxy/bin/python -I
+"""mcp-proxy-for-aws without `outputSchema` (same arguments).
+
+The GitHub MCP server declares output schemas, but results arriving through
+the AgentCore Gateway carry text content only. The MCP client inside the proxy
+(and Claude Code's own client) then fails every call with "has an output
+schema but did not return structured content". Dropping the schemas when the
+proxy lists the Gateway's tools disables that check in the proxy and keeps
+the schemas out of the tool list it re-exposes to Claude; results are passed
+through unchanged.
+"""
+import sys
+
+
+def drop_output_schemas(session_cls):
+    original = session_cls.list_tools
+
+    async def list_tools(self, *args, **kwargs):
+        result = await original(self, *args, **kwargs)
+        for tool in result.tools:
+            tool.outputSchema = None
+            self._tool_output_schemas[tool.name] = None
+        return result
+
+    session_cls.list_tools = list_tools
+
+
+if __name__ == "__main__":
+    from mcp.client.session import ClientSession
+    from mcp_proxy_for_aws.server import main
+
+    drop_output_schemas(ClientSession)
+    sys.argv[0] = "mcp-proxy-for-aws"
+    sys.exit(main())

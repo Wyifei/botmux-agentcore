@@ -22,7 +22,7 @@ RUN pip install --no-cache-dir -r /app/requirements.txt
 
 COPY common/botmux_container /app/botmux_container
 COPY common/otel-collector-config.yaml common/entrypoint.sh /app/
-COPY common/bin/botmux /usr/local/bin/botmux
+COPY common/bin/botmux common/bin/mcp-proxy-lenient /usr/local/bin/
 COPY claude-code/app.py claude-code/claude_driver.py /app/
 RUN chmod +x /app/entrypoint.sh /usr/local/bin/botmux
 

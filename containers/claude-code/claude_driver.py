@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sys
 from pathlib import Path
 
 import boto3
@@ -140,7 +141,9 @@ class ClaudeDriver:
         return {
             "agentcore": {
                 "type": "stdio",
-                "command": "/opt/mcp-proxy/bin/mcp-proxy-for-aws",
+                # mcp-proxy-for-aws minus GitHub's outputSchema, which Gateway
+                # results (text only) can never satisfy.
+                "command": "/usr/local/bin/mcp-proxy-lenient",
                 "args": [url, "--service", "bedrock-agentcore", "--region", os.environ.get("AWS_REGION", "")],
                 # Keep the service's ADOT auto-instrumentation out of the proxy.
                 "env": {"PYTHONPATH": "", "OTEL_SDK_DISABLED": "true"},
@@ -161,6 +164,8 @@ class ClaudeDriver:
             sync_skills, Path(config_dir), self.workspace / ".botmux", registry_id,
             lambda: boto3.client("agent-registry", region_name=os.environ.get("AWS_REGION")),
         )
+        if summary.get("error"):
+            print(f"registry skill sync failed: {summary['error']}", file=sys.stderr, flush=True)
         changes = [f"+{n}" for n in summary["installed"]] + [f"-{n}" for n in summary["removed"]]
         if changes:
             emit({"type": "progress", "text": f"📚 Registry skills: {' '.join(changes)}"})
