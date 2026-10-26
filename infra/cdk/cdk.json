@@ -3,7 +3,9 @@
   "context": {
     "botmux:account": "870414140965",
     "botmux:region": "ap-northeast-1",
-    "botmux:instanceTypes": ["m7g.large"],
+    "botmux:instanceTypes": [
+      "m7g.large"
+    ],
     "botmux:workspaceGiB": 30,
     "botmux:instanceIdleSeconds": 1800,
     "botmux:sessionIdleSeconds": 1800,
@@ -11,6 +13,12 @@
     "botmux:retentionDays": 7,
     "botmux:staleDays": 14,
     "botmux:evalSamplingPercent": 10,
-    "botmux:logRetentionDays": 30
+    "botmux:logRetentionDays": 30,
+    "botmux:githubPatProviderArn": "arn:aws:bedrock-agentcore:ap-northeast-1:870414140965:token-vault/default/apikeycredentialprovider/botmux-github-pat",
+    "botmux:githubPatSecretArn": "arn:aws:secretsmanager:ap-northeast-1:870414140965:secret:bedrock-agentcore-identity!default/apikey/botmux-github-pat-fd524687-9deAPG",
+    "botmux:githubCloneProviderName": "botmux-github-clone",
+    "botmux:githubCloneProviderArn": "arn:aws:bedrock-agentcore:ap-northeast-1:870414140965:token-vault/default/apikeycredentialprovider/botmux-github-clone",
+    "botmux:githubCloneSecretArn": "arn:aws:secretsmanager:ap-northeast-1:870414140965:secret:bedrock-agentcore-identity!default/apikey/botmux-github-clone-9477ba49-MmX1nU",
+    "botmux:githubTargetEnabled": false
   }
 }

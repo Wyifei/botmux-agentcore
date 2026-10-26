@@ -27,11 +27,14 @@ export class AgentCoreClient {
   }
 
   /** Invoke one container op. Resolves the `{ ok: true, ... }` body. */
-  async invoke({ runtimeArn, qualifier, runtimeSessionId }, payload) {
+  async invoke({ runtimeArn, qualifier, runtimeSessionId, runtimeUserId }, payload) {
     const response = await this.client.send(new InvokeAgentRuntimeCommand({
       agentRuntimeArn: runtimeArn,
       qualifier,
       runtimeSessionId,
+      // With SigV4 inbound auth the runtime only mints a workload access
+      // token (needed by the container to read Identity) when a user id is set.
+      ...(runtimeUserId ? { runtimeUserId } : {}),
       contentType: 'application/json',
       accept: 'application/json',
       payload: new TextEncoder().encode(JSON.stringify(payload)),

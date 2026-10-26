@@ -12,6 +12,10 @@ RUN curl -fsSL -o /tmp/otelcol.tar.gz \
     && tar -xzf /tmp/otelcol.tar.gz -C /usr/local/bin otelcol-contrib \
     && rm /tmp/otelcol.tar.gz
 
+# SigV4 stdio proxy to the AgentCore Gateway, in its own venv so the
+# service's ADOT auto-instrumentation and dependency pins never reach it.
+RUN python -m venv /opt/mcp-proxy && /opt/mcp-proxy/bin/pip install --no-cache-dir mcp-proxy-for-aws==1.7.0
+
 WORKDIR /app
 COPY claude-code/requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt

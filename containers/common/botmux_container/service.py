@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional, Protocol
 
 from .eventlog import TURN_ID_RE, EventLog
+from .repo import TokenFetcher, ensure_cloned
 
 log = logging.getLogger("botmux_container")
 
@@ -89,7 +90,12 @@ class Service:
         return self._meta_dir / "thread.json"
 
     # ── dispatch ─────────────────────────────────────────────────────────
-    async def handle(self, payload: Any, runtime_session_id: Optional[str] = None) -> dict[str, Any]:
+    async def handle(
+        self,
+        payload: Any,
+        runtime_session_id: Optional[str] = None,
+        fetch_token: Optional[TokenFetcher] = None,
+    ) -> dict[str, Any]:
         if not isinstance(payload, dict) or not isinstance(payload.get("op"), str):
             return _error("bad_request", "payload must be an object with a string `op`")
         op = payload["op"]
@@ -103,7 +109,7 @@ class Service:
         if handler is None:
             return _error("unsupported_op", f"unsupported op: {op}")
         try:
-            result = await handler(payload, runtime_session_id)
+            result = await handler(payload, {"runtime_session_id": runtime_session_id, "fetch_token": fetch_token})
         except OpError as e:
             return _error(e.code, e.message)
         except Exception as e:  # noqa: BLE001 - the caller needs a structured error, not a 500
@@ -112,17 +118,21 @@ class Service:
         return {"ok": True, "bootId": self.boot_id, **result}
 
     # ── ops ──────────────────────────────────────────────────────────────
-    async def _hello(self, p: dict[str, Any], _sid: Optional[str]) -> dict[str, Any]:
+    async def _hello(self, p: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         botmux_session_id = p.get("botmuxSessionId")
         if not isinstance(botmux_session_id, str) or not SESSION_ID_RE.match(botmux_session_id):
             raise OpError("bad_request", "botmuxSessionId is required")
         expect_existing = p.get("expectExisting") is True
         workspace_state = self._check_marker(botmux_session_id, expect_existing)
-        return {
+        result = {
             "agentKind": self.driver.agent_kind,
             "cliVersion": self.driver.cli_version(),
             "workspace": workspace_state,
         }
+        if workspace_state != "lost" and p.get("repository") is not None:
+            # Never clone into a volume that is not this session's.
+            result["repository"] = await ensure_cloned(self.workspace / "project", p["repository"], ctx["fetch_token"])
+        return result
 
     def _check_marker(self, botmux_session_id: str, expect_existing: bool) -> str:
         if self._marker.exists():
@@ -140,7 +150,8 @@ class Service:
         tmp.replace(self._marker)
         return "created"
 
-    async def _start_turn(self, p: dict[str, Any], runtime_session_id: Optional[str]) -> dict[str, Any]:
+    async def _start_turn(self, p: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        runtime_session_id = ctx["runtime_session_id"]
         turn_id = p.get("turnId")
         prompt = p.get("prompt")
         if not isinstance(turn_id, str) or not TURN_ID_RE.match(turn_id):
@@ -219,7 +230,7 @@ class Service:
             self._tasks.pop(req.turn_id, None)
             self._on_task_end(token)
 
-    async def _poll(self, p: dict[str, Any], _sid: Optional[str]) -> dict[str, Any]:
+    async def _poll(self, p: dict[str, Any], _ctx: dict[str, Any]) -> dict[str, Any]:
         turn_id = p.get("turnId")
         since = p.get("sinceSeq", 0)
         if not isinstance(turn_id, str) or not TURN_ID_RE.match(turn_id):
@@ -240,7 +251,7 @@ class Service:
         done = elog.is_done() and (not events or events[-1]["seq"] >= _done_seq(elog))
         return {"events": events, "done": done}
 
-    async def _cancel_turn(self, p: dict[str, Any], _sid: Optional[str]) -> dict[str, Any]:
+    async def _cancel_turn(self, p: dict[str, Any], _ctx: dict[str, Any]) -> dict[str, Any]:
         turn_id = p.get("turnId")
         task = self._tasks.get(turn_id) if isinstance(turn_id, str) else None
         if task is None:
@@ -252,7 +263,7 @@ class Service:
             pass
         return {"cancelled": True}
 
-    async def _status(self, _p: dict[str, Any], _sid: Optional[str]) -> dict[str, Any]:
+    async def _status(self, _p: dict[str, Any], _ctx: dict[str, Any]) -> dict[str, Any]:
         thread_id = None
         if self._thread_file.exists():
             try:

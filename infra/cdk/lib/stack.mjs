@@ -14,6 +14,7 @@
 import { fileURLToPath } from 'node:url';
 import {
   ArnFormat, CfnOutput, Duration, RemovalPolicy, Stack, Tags,
+  aws_agentregistry as agentregistry,
   aws_bedrockagentcore as agentcore,
   aws_cloudwatch as cloudwatch,
   aws_dynamodb as dynamodb,
@@ -164,6 +165,100 @@ export class BotmuxAgentCoreStack extends Stack {
       ],
     }));
 
+    // ── tools: Registry + Gateway (GitHub MCP, Registry MCP) ─────────────
+    // One IAM-authorized Gateway is the only MCP server the agent talks to.
+    //   github   → GitHub's hosted MCP; the PAT lives in AgentCore Identity and
+    //              is injected by the Gateway, so it never enters the container.
+    //   registry → this account's AWS Agent Registry (approved skills / MCPs).
+    const registry = new agentregistry.CfnRegistry(this, 'Registry', {
+      name: 'botmux_registry',
+      description: 'Skills and MCP servers approved for botmux coding agents',
+      authorizerType: 'AWS_IAM',
+    });
+    const gatewayRole = new iam.Role(this, 'GatewayRole', {
+      assumedBy: agentcorePrincipal({ StringEquals: { 'aws:SourceAccount': this.account } }),
+      description: 'botmux gateway: outbound credentials for GitHub and Registry targets',
+    });
+    gatewayRole.addToPolicy(new iam.PolicyStatement({
+      sid: 'OutboundApiKey',
+      actions: ['bedrock-agentcore:GetWorkloadAccessToken', 'bedrock-agentcore:GetResourceApiKey'],
+      resources: [
+        `arn:aws:bedrock-agentcore:${this.region}:${this.account}:workload-identity-directory/default`,
+        `arn:aws:bedrock-agentcore:${this.region}:${this.account}:workload-identity-directory/default/workload-identity/*`,
+        `arn:aws:bedrock-agentcore:${this.region}:${this.account}:token-vault/default`,
+        c.githubPatProviderArn,
+      ],
+    }));
+    gatewayRole.addToPolicy(new iam.PolicyStatement({
+      sid: 'OutboundApiKeySecret', actions: ['secretsmanager:GetSecretValue'], resources: [c.githubPatSecretArn],
+    }));
+    gatewayRole.addToPolicy(new iam.PolicyStatement({
+      sid: 'RegistryMcp',
+      actions: [
+        'agent-registry:InvokeRegistryMcp', 'agent-registry:SearchDiscoverableRegistryRecords',
+        'agent-registry:ListDiscoverableRegistryRecords', 'agent-registry:BatchGetDiscoverableRegistryRecord',
+      ],
+      resources: [registry.attrRegistryArn],
+    }));
+    const gateway = new agentcore.CfnGateway(this, 'Gateway', {
+      name: 'botmux-gateway',
+      description: 'MCP tools for botmux coding agents',
+      protocolType: 'MCP',
+      authorizerType: 'AWS_IAM',
+      roleArn: gatewayRole.roleArn,
+    });
+    gateway.node.addDependency(gatewayRole);
+    // The Gateway lists the target's tools when it is created, so the GitHub
+    // target can only be deployed once a real PAT is in AgentCore Identity.
+    const githubTarget = c.githubTargetEnabled && new agentcore.CfnGatewayTarget(this, 'GithubTarget', {
+      gatewayIdentifier: gateway.attrGatewayIdentifier,
+      name: 'github',
+      description: "GitHub's hosted MCP server (repos, issues, pull requests)",
+      targetConfiguration: { mcp: { mcpServer: { endpoint: 'https://api.githubcopilot.com/mcp/' } } },
+      credentialProviderConfigurations: [{
+        credentialProviderType: 'API_KEY',
+        credentialProvider: {
+          apiKeyCredentialProvider: {
+            providerArn: c.githubPatProviderArn,
+            credentialLocation: 'HEADER',
+            credentialParameterName: 'Authorization',
+            credentialPrefix: 'Bearer ',
+          },
+        },
+      }],
+    });
+    const registryTarget = new agentcore.CfnGatewayTarget(this, 'RegistryTarget', {
+      gatewayIdentifier: gateway.attrGatewayIdentifier,
+      name: 'registry',
+      description: 'AWS Agent Registry: search approved skills and MCP servers',
+      targetConfiguration: {
+        mcp: { mcpServer: { endpoint: `https://agent-registry.${this.region}.api.aws/registry/${registry.attrRegistryId}/mcp` } },
+      },
+      credentialProviderConfigurations: [{
+        credentialProviderType: 'GATEWAY_IAM_ROLE',
+        credentialProvider: { iamCredentialProvider: { service: 'agent-registry', region: this.region } },
+      }],
+    });
+
+    executionRole.addToPolicy(new iam.PolicyStatement({
+      sid: 'InvokeGateway', actions: ['bedrock-agentcore:InvokeGateway'], resources: [gateway.attrGatewayArn],
+    }));
+    executionRole.addToPolicy(new iam.PolicyStatement({
+      // Read-only clone token, fetched with the workload access token the
+      // runtime mints per invocation (provider passes runtimeUserId).
+      sid: 'GitCloneToken',
+      actions: ['bedrock-agentcore:GetResourceApiKey'],
+      resources: [
+        `arn:aws:bedrock-agentcore:${this.region}:${this.account}:token-vault/default`,
+        `arn:aws:bedrock-agentcore:${this.region}:${this.account}:workload-identity-directory/default`,
+        `arn:aws:bedrock-agentcore:${this.region}:${this.account}:workload-identity-directory/default/workload-identity/*`,
+        c.githubCloneProviderArn,
+      ],
+    }));
+    executionRole.addToPolicy(new iam.PolicyStatement({
+      sid: 'GitCloneTokenSecret', actions: ['secretsmanager:GetSecretValue'], resources: [c.githubCloneSecretArn],
+    }));
+
     // ── compute ──────────────────────────────────────────────────────────
     const capacityProvider = new agentcore.CfnCapacityProvider(this, 'CapacityProvider', {
       name: `${RUNTIME_NAME}_cp`,
@@ -202,10 +297,14 @@ export class BotmuxAgentCoreStack extends Stack {
         BOTMUX_CLAUDE_MODEL: c.model,
         BOTMUX_TELEMETRY_LOG_GROUP: telemetryLogGroup.logGroupName,
         BOTMUX_METRICS_LOG_GROUP: metricsLogGroup.logGroupName,
+        BOTMUX_GATEWAY_URL: gateway.attrGatewayUrl,
+        BOTMUX_GIT_CLONE_PROVIDER: c.githubCloneProviderName,
       },
     });
     // The role's policies must exist before AgentCore validates image access.
     runtime.node.addDependency(executionRole);
+    runtime.node.addDependency(registryTarget);
+    if (githubTarget) runtime.node.addDependency(githubTarget);
 
     // The runtime's own log group holds full prompts, responses and tool
     // output (unified spans). AgentCore may or may not have created it yet, so
@@ -347,7 +446,9 @@ export class BotmuxAgentCoreStack extends Stack {
       statements: [
         new iam.PolicyStatement({
           // InvokeAgentRuntime authorizes against the endpoint sub-resource.
-          actions: ['bedrock-agentcore:InvokeAgentRuntime', 'bedrock-agentcore:StopRuntimeSession'],
+          // ...ForUser: the provider passes runtimeUserId so the runtime mints a
+          // workload access token (needed for the Identity clone token).
+          actions: ['bedrock-agentcore:InvokeAgentRuntime', 'bedrock-agentcore:InvokeAgentRuntimeForUser', 'bedrock-agentcore:StopRuntimeSession'],
           resources: [runtimeArn, `${runtimeArn}/runtime-endpoint/*`],
         }),
         new iam.PolicyStatement({
@@ -369,6 +470,8 @@ export class BotmuxAgentCoreStack extends Stack {
     new CfnOutput(this, 'CapacityProviderId', { value: capacityProvider.attrCapacityProviderId });
     new CfnOutput(this, 'LedgerTable', { value: ledger.tableName });
     new CfnOutput(this, 'ProviderRoleArn', { value: providerRole.roleArn });
+    new CfnOutput(this, 'GatewayUrl', { value: gateway.attrGatewayUrl });
+    new CfnOutput(this, 'RegistryId', { value: registry.attrRegistryId });
     new CfnOutput(this, 'OnlineEvaluationConfigId', { value: onlineEval.attrOnlineEvaluationConfigId });
   }
 }

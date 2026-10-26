@@ -172,3 +172,24 @@ def test_unknown_op_and_bad_payload(tmp_path):
     assert run(svc.handle({"op": "nope"}))["error"]["code"] == "unsupported_op"
     assert run(svc.handle("x"))["error"]["code"] == "bad_request"
     assert run(svc.handle({"op": "poll", "turnId": "missing", "sinceSeq": 0}))["error"]["code"] == "unknown_turn"
+
+
+def test_hello_clones_only_into_this_sessions_volume(tmp_path):
+    calls = []
+
+    async def fetch(provider):
+        calls.append(provider)
+        raise RuntimeError("stop before git")
+
+    async def main():
+        svc = Service(tmp_path, FakeDriver())
+        lost = await svc.handle({"op": "hello", "botmuxSessionId": "s1", "expectExisting": True,
+                                 "repository": {"url": "acme/app"}}, None, fetch)
+        created = await svc.handle({"op": "hello", "botmuxSessionId": "s1",
+                                    "repository": {"url": "acme/app"}}, None, fetch)
+        return lost, created
+
+    lost, created = run(main())
+    assert lost["workspace"] == "lost" and "repository" not in lost
+    assert created["workspace"] == "created" and created["repository"]["status"] == "failed"
+    assert calls == ["botmux-github-clone"]

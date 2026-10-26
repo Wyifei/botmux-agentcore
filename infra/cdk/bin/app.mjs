@@ -18,5 +18,11 @@ new BotmuxAgentCoreStack(app, 'BotmuxAgentCore', {
     staleDays: ctx('staleDays'),
     evalSamplingPercent: ctx('evalSamplingPercent'),
     logRetentionDays: ctx('logRetentionDays'),
+    githubTargetEnabled: ctx('githubTargetEnabled') === true,
+    githubPatProviderArn: ctx('githubPatProviderArn'),
+    githubPatSecretArn: ctx('githubPatSecretArn'),
+    githubCloneProviderName: ctx('githubCloneProviderName'),
+    githubCloneProviderArn: ctx('githubCloneProviderArn'),
+    githubCloneSecretArn: ctx('githubCloneSecretArn'),
   },
 });

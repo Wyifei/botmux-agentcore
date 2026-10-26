@@ -5,7 +5,8 @@ import logging
 import os
 from pathlib import Path
 
-from bedrock_agentcore.runtime import BedrockAgentCoreApp
+from bedrock_agentcore.identity.auth import IdentityClient
+from bedrock_agentcore.runtime import BedrockAgentCoreApp, BedrockAgentCoreContext
 
 from botmux_container import Service, TurnRequest
 from claude_driver import ClaudeDriver
@@ -42,9 +43,24 @@ def _turn_end(token) -> None:
 service = Service(WORKSPACE, ClaudeDriver(WORKSPACE), on_task_start=_turn_start, on_task_end=_turn_end)
 
 
+def _token_fetcher():
+    """API keys from AgentCore Identity, using the workload access token the
+    runtime minted for THIS invocation (present when the caller passed
+    runtimeUserId). None when there is no token to use."""
+    wat = BedrockAgentCoreContext.get_workload_access_token()
+    if not wat:
+        return None
+
+    async def fetch(provider_name: str) -> str:
+        client = IdentityClient(os.environ.get("AWS_REGION", ""))
+        return await client.get_api_key(provider_name=provider_name, agent_identity_token=wat)
+
+    return fetch
+
+
 @app.entrypoint
 async def invoke(payload, context):
-    return await service.handle(payload, getattr(context, "session_id", None))
+    return await service.handle(payload, getattr(context, "session_id", None), _token_fetcher())
 
 
 if __name__ == "__main__":
