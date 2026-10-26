@@ -1,0 +1,34 @@
+// Lambda entrypoint, invoked on a schedule by EventBridge (see infra/cdk).
+import { agentcoreSessions, dynamoLedger, managedEc2 } from './src/adapters.mjs';
+import { reap } from './src/reaper.mjs';
+
+function config(env = process.env) {
+  const capacityProviderIds = (env.CAPACITY_PROVIDER_IDS ?? '').split(',').map(s => s.trim()).filter(Boolean);
+  if (!env.LEDGER_TABLE || capacityProviderIds.length === 0) {
+    throw new Error('LEDGER_TABLE and CAPACITY_PROVIDER_IDS must be set');
+  }
+  return {
+    table: env.LEDGER_TABLE,
+    region: env.AWS_REGION,
+    capacityProviderIds,
+    retentionDays: Number(env.RETENTION_DAYS ?? 7),
+    staleDays: Number(env.STALE_DAYS ?? 14),
+  };
+}
+
+export async function handler() {
+  const c = config();
+  const summary = await reap({
+    ledger: dynamoLedger(c),
+    agentcore: agentcoreSessions(c),
+    ec2: managedEc2(c),
+    config: c,
+  });
+  return {
+    deleted: summary.deleted.length,
+    deleteFailed: summary.deleteFailed.length,
+    staleActive: summary.staleActive.length,
+    orphanInstances: summary.orphanInstances.length,
+    orphanVolumes: summary.orphanVolumes.length,
+  };
+}

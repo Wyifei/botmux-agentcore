@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { ContainerOpError } from '../src/agentcore-client.mjs';
-import { Ledger } from '../src/ledger.mjs';
+import { FileLedger as Ledger } from '../src/ledger.mjs';
 import { PROTOCOL, Runner, VERSION, runtimeSessionIdFor } from '../src/runner.mjs';
 
 // Conformance oracle: botmux's own protocol parser and state normalizer.
@@ -146,7 +146,7 @@ test('start provisions, records the ledger and reports generation 1', async () =
   const rsid = runtimeSessionIdFor('sess-1');
   assert.equal(ready.state.generation, 1);
   assert.equal(ready.state.remoteSessionId, `${rsid}/g1`);
-  assert.equal(h.ledger.get(rsid).status, 'active');
+  assert.equal((await h.ledger.get(rsid)).status, 'active');
   assert.equal(h.fake.calls[0].payload.expectExisting, false);
 });
 
@@ -204,7 +204,7 @@ test('cancel stops (does not delete) the session and marks the ledger closed', a
   const rsid = runtimeSessionIdFor('sess-1');
   assert.deepEqual(h.fake.stopped, [rsid]);
   assert.deepEqual(h.fake.deleted, []);
-  assert.equal(h.ledger.get(rsid).status, 'closed');
+  assert.equal((await h.ledger.get(rsid)).status, 'closed');
   assert.equal(h.events.at(-1).status, 'closed');
 });
 
@@ -224,7 +224,7 @@ test('rebuild after close reuses the AgentCore session, advances generation and 
   assert.equal(ready.state.generation, persisted.generation + 1);
   assert.equal(ready.state.providerState.runtimeSessionId, persisted.providerState.runtimeSessionId);
   assert.equal(ready.state.agentThreadId, 'thread-1');
-  assert.equal(second.ledger.get(persisted.providerState.runtimeSessionId).status, 'active');
+  assert.equal((await second.ledger.get(persisted.providerState.runtimeSessionId)).status, 'active');
 });
 
 test('reattach keeps the generation while the container is the same and advances it after a reboot', async () => {
@@ -250,7 +250,7 @@ test('resume of a reaped session fails before invoking AgentCore', async () => {
   const first = harness({ fake, ledgerDir });
   await first.cmd('start', { sessionId: 'sess-1', cwd: '/tmp' });
   const state = first.of('ready')[0].state;
-  first.ledger.update(state.providerState.runtimeSessionId, { status: 'deleted' });
+  await first.ledger.update(state.providerState.runtimeSessionId, { status: 'deleted' });
 
   const callsBefore = fake.calls.length;
   const second = harness({ fake, ledgerDir });
@@ -274,7 +274,7 @@ test('resume onto an empty volume fails, deletes the stray session and marks the
   await second.cmd('resume', { sessionId: 'sess-1', cwd: '/tmp', state, resumeMode: 'rebuild' });
   assert.equal(second.events[0].code, 'workspace_lost');
   assert.deepEqual(fake.deleted, [rsid]);
-  assert.equal(second.ledger.get(rsid).status, 'deleted');
+  assert.equal((await second.ledger.get(rsid)).status, 'deleted');
 });
 
 test('an instance replaced mid-turn advances the generation before the terminal event', async () => {

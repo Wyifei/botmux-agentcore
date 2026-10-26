@@ -1,0 +1,16 @@
+{
+  "name": "botmux-agentcore-reaper",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Scheduled Lambda that reclaims AgentCore sessions botmux closed long ago and reports orphans",
+  "type": "module",
+  "main": "index.mjs",
+  "engines": { "node": ">=20" },
+  "scripts": { "test": "node --test test/*.test.mjs" },
+  "dependencies": {
+    "@aws-sdk/client-bedrock-agentcore": "3.1156.0",
+    "@aws-sdk/client-dynamodb": "3.1156.0",
+    "@aws-sdk/client-ec2": "3.1156.0",
+    "@aws-sdk/lib-dynamodb": "3.1156.0"
+  }
+}

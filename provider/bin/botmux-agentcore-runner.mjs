@@ -3,13 +3,13 @@
 // events on stdout, diagnostics on stderr (botmux only counts stderr bytes).
 import readline from 'node:readline';
 import { AgentCoreClient } from '../src/agentcore-client.mjs';
-import { Ledger, defaultLedgerDir } from '../src/ledger.mjs';
+import { ledgerFromEnv } from '../src/ledger.mjs';
 import { Runner, loadConfig } from '../src/runner.mjs';
 
 const config = loadConfig();
 const runner = new Runner({
   client: new AgentCoreClient({ region: config.region }),
-  ledger: new Ledger(defaultLedgerDir()),
+  ledger: await ledgerFromEnv(),
   config,
   emit: event => process.stdout.write(`${JSON.stringify(event)}\n`),
   log: line => process.stderr.write(`[agentcore-runner] ${line}\n`),

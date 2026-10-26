@@ -1,0 +1,16 @@
+{
+  "app": "node bin/app.mjs",
+  "context": {
+    "botmux:account": "870414140965",
+    "botmux:region": "ap-southeast-1",
+    "botmux:instanceTypes": ["m7g.large"],
+    "botmux:workspaceGiB": 30,
+    "botmux:instanceIdleSeconds": 1800,
+    "botmux:sessionIdleSeconds": 1800,
+    "botmux:model": "global.anthropic.claude-sonnet-5-5",
+    "botmux:retentionDays": 7,
+    "botmux:staleDays": 14,
+    "botmux:evalSamplingPercent": 10,
+    "botmux:logRetentionDays": 30
+  }
+}

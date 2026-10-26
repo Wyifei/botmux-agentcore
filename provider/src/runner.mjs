@@ -162,7 +162,7 @@ export class Runner {
     }
     this.takeLaunchOptions(command);
     const runtimeSessionId = runtimeSessionIdFor(command.sessionId);
-    this.ledger.update(runtimeSessionId, {
+    await this.ledger.update(runtimeSessionId, {
       status: 'active', botmuxSessionId: command.sessionId, runtimeArn, qualifier, capacityProviderId,
       lastActivityAt: new Date().toISOString(), closedAt: null, deletedAt: null,
     });
@@ -197,7 +197,7 @@ export class Runner {
       return;
     }
     this.takeLaunchOptions(command);
-    const record = this.ledger.get(ps.runtimeSessionId);
+    const record = await this.ledger.get(ps.runtimeSessionId);
     if (record?.status === 'deleted') {
       // Checked BEFORE invoking: a deleted id would silently provision a new,
       // empty instance (spike S10).
@@ -206,6 +206,11 @@ export class Runner {
       return;
     }
     this.state = state;
+    // Mark active before invoking so the reaper does not reclaim the volume
+    // while this resume is attaching it.
+    await this.ledger.update(ps.runtimeSessionId, {
+      status: 'active', lastActivityAt: new Date().toISOString(), closedAt: null,
+    });
     const hello = await this.client.invoke(this.target, {
       op: 'hello', botmuxSessionId: ps.botmuxSessionId, expectExisting: true,
     });
@@ -213,14 +218,11 @@ export class Runner {
       // A fresh empty volume was provisioned for a session we believed alive:
       // never adopt it as the old conversation, and release it right away.
       await this.client.deleteSession(this.target).catch(error => this.log(`delete after lost workspace failed: ${error}`));
-      this.ledger.update(ps.runtimeSessionId, { status: 'deleted', deletedAt: new Date().toISOString(), deletedReason: 'workspace_lost' });
+      await this.ledger.update(ps.runtimeSessionId, { status: 'deleted', deletedAt: new Date().toISOString(), deletedReason: 'workspace_lost' });
       this.fail(command, 'workspace_lost', '远端工作区已丢失，无法恢复原会话。请在话题里发送新消息开启新会话。');
       return;
     }
     this.observeBoot(hello.bootId, { force: command.resumeMode === 'rebuild' });
-    this.ledger.update(ps.runtimeSessionId, {
-      status: 'active', lastActivityAt: new Date().toISOString(), closedAt: null,
-    });
     this.status = 'ready';
     this.emit({ type: 'ready', requestId: command.requestId, state: this.state });
   }
@@ -242,10 +244,11 @@ export class Runner {
     turn.done = this.runTurn(command, turn).catch(error => {
       this.log(`turn ${command.turnId} crashed: ${error?.stack ?? error}`);
       if (!turn.aborted) this.fail(null, 'provider_error', error?.message, { turnId: command.turnId, status: 'ambiguous' });
-    }).finally(() => {
+    }).finally(async () => {
       if (this.activeTurn === turn) this.activeTurn = null;
       if (this.status === 'busy') this.status = 'ready';
-      this.ledger.update(this.target.runtimeSessionId, { lastActivityAt: new Date().toISOString() });
+      await this.ledger.update(this.target.runtimeSessionId, { lastActivityAt: new Date().toISOString() })
+        .catch(error => this.log(`ledger touch failed: ${error}`));
     });
   }
 
@@ -392,7 +395,7 @@ export class Runner {
       // Nothing running in the session is the state we want.
       if (error?.name !== 'ResourceNotFoundException') throw error;
     });
-    this.ledger.update(this.target.runtimeSessionId, { status: 'closed', closedAt: new Date().toISOString() });
+    await this.ledger.update(this.target.runtimeSessionId, { status: 'closed', closedAt: new Date().toISOString() });
     this.status = 'closed';
     this.emit({ type: 'status', requestId: command.requestId, status: 'closed', state: this.state });
   }
