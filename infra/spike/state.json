@@ -20,17 +20,18 @@
   "instanceProfile": "AmazonBedrockAgentCoreCapacityProviderDefaultInstanceRole-botmux",
   "execRole": "BotmuxAgentCoreClaudeExecRole",
   "ecrRepo": "botmux-agentcore/claude-code",
-  "capacityProviderId": "botmux_spike-FSTdy5B7Se",
-  "runtimeArn": "arn:aws:bedrock-agentcore:ap-southeast-1:870414140965:runtime/botmux_claude_spike-w0pPXK7ST4",
-  "runtimeId": "botmux_claude_spike-w0pPXK7ST4",
-  "sessions": [
-    "bmx-spike-s1-1792995318-0000000000000000 (deleted)",
-    "bmx-spike-s2-1792995660-0000000000000000"
-  ],
-  "capacityProviderIdIdle": "botmux_spike_idle-Ga168yKsPz",
-  "runtimeArnIdle": "arn:aws:bedrock-agentcore:ap-southeast-1:870414140965:runtime/botmux_claude_spike_idle-QiZbstC2SB",
-  "runtimeIdIdle": "botmux_claude_spike_idle-QiZbstC2SB",
   "capacityProviderIdMain": "botmux_cp_main-5PeXVpQjJb",
   "runtimeArnMain": "arn:aws:bedrock-agentcore:ap-southeast-1:870414140965:runtime/botmux_claude-hlfd608opR",
-  "runtimeIdMain": "botmux_claude-hlfd608opR"
+  "runtimeIdMain": "botmux_claude-hlfd608opR",
+  "deleted": {
+    "runtimes": [
+      "botmux_claude_spike",
+      "botmux_claude_spike_idle"
+    ],
+    "capacityProviders": [
+      "botmux_spike-FSTdy5B7Se",
+      "botmux_spike_idle-Ga168yKsPz"
+    ],
+    "at": "2026-10-26"
+  }
 }

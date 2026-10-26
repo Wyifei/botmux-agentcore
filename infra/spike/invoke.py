@@ -20,8 +20,8 @@ import boto3
 from botocore.config import Config
 
 STATE = json.loads((Path(__file__).parent / "state.json").read_text())
-# SPIKE_RUNTIME=Idle selects the runtime on the idleInstanceTimeout capacity provider.
-RUNTIME_ARN = STATE["runtimeArn" + __import__("os").environ.get("SPIKE_RUNTIME", "")]
+# SPIKE_RUNTIME selects the runtimeArn<suffix> entry in state.json (default: Main).
+RUNTIME_ARN = STATE["runtimeArn" + __import__("os").environ.get("SPIKE_RUNTIME", "Main")]
 client = boto3.client(
     "bedrock-agentcore",
     region_name=STATE["region"],
