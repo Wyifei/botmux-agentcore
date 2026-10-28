@@ -78,6 +78,10 @@ if (process.env.E2E_SCENARIO === 'repo') {
     + '1) Is /mnt/workspace/project a git checkout? Give `git remote get-url origin` and the top-level file list. '
     + '2) Which skills do you have available? Is github-pr-via-gateway among them? '
     + '3) Using a github___ MCP tool, list the branches of the origin repository.');
+} else if (process.env.E2E_SCENARIO === 'git') {
+  await turn('turn-1', 'Answer briefly. 1) Run `git clone https://github.com/Wyifei/2048-JAVA.git /mnt/workspace/extra/2048` '
+    + 'and report whether it succeeded and the top-level files. 2) In that clone, create a branch e2e-push-probe and run '
+    + '`git push origin e2e-push-probe`; report the exact error line (it is expected to fail). Do not print any token.');
 } else if (process.env.E2E_SCENARIO === 'tools') {
   await turn('turn-1', 'Run `botmux send "e2e progress from the shim"` and then `botmux history --limit 3`, and report any warnings they print. '
     + 'Then call the registry search tool with the query "skill" and say how many records it found. List the exact names of your MCP tools that contain "registry" or "github".');
