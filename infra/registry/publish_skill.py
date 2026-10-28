@@ -4,8 +4,10 @@
         [--registry-id <id>] [--region ap-northeast-1] [--repository https://github.com/o/r --path skills/x]
 
 The record's name comes from the SKILL.md frontmatter. `--repository/--path`
-record where the full skill bundle (scripts/, references/) lives; the
-container sync fetches it from there. Re-running creates a new revision.
+record where the full skill bundle (scripts/, references/) lives. Re-running
+updates the existing record of the same name (a new recordVersion, approved
+again) instead of creating a duplicate, which the container sync would see as
+two skills with one name.
 """
 import argparse
 import json
@@ -55,15 +57,46 @@ def main():
         skill_descriptor.update({"data": json.dumps(definition), "dataSchemaVersion": "0.1.0"})
 
     ctl = boto3.client("agent-registry-control", region_name=a.region)
-    rec = ctl.create_registry_record(
-        registryId=registry_id,
-        name=meta["name"],
-        description=meta["description"][:1000],
-        recordType="SKILL",
-        descriptors={"agentSkillsDefinition": skill_descriptor},
-        recordVersion=time.strftime("%Y%m%d.%H%M%S"),
-    )
-    approve(ctl, registry_id, rec["recordArn"].rsplit("/", 1)[1], meta["name"])
+    fields = {
+        "description": meta["description"][:1000],
+        "descriptors": {"agentSkillsDefinition": skill_descriptor},
+        "recordVersion": time.strftime("%Y%m%d.%H%M%S"),
+    }
+    existing = live_record(ctl, registry_id, meta["name"])
+    if existing:
+        ctl.update_registry_record(
+            registryId=registry_id, recordId=existing,
+            description={"optionalValue": fields["description"]},
+            descriptors=optional(fields["descriptors"], depth=4),
+            recordVersion=fields["recordVersion"],
+        )
+        record_id = existing
+    else:
+        rec = ctl.create_registry_record(registryId=registry_id, name=meta["name"], recordType="SKILL", **fields)
+        record_id = rec["recordArn"].rsplit("/", 1)[1]
+    approve(ctl, registry_id, record_id, meta["name"])
+
+
+def optional(value, depth):
+    """Update APIs wrap every field (down to `depth` levels) as {"optionalValue": ...}."""
+    if depth == 0 or not isinstance(value, dict):
+        return {"optionalValue": value}
+    return {"optionalValue": {k: optional(v, depth - 1) for k, v in value.items()}}
+
+
+def live_record(ctl, registry_id, name):
+    """Id of the non-deprecated SKILL record with this name, if any."""
+    matches, token = [], None
+    while True:
+        page = ctl.list_registry_records(registryId=registry_id, **({"nextToken": token} if token else {}))
+        matches += [r["recordId"] for r in page.get("registryRecords", [])
+                    if r.get("name") == name and r.get("recordType") == "SKILL" and r.get("status") != "DEPRECATED"]
+        token = page.get("nextToken")
+        if not token:
+            break
+    if len(matches) > 1:
+        raise SystemExit(f"{len(matches)} live records named {name}: {matches}; deprecate the extras first")
+    return matches[0] if matches else None
 
 
 def approve(ctl, registry_id, record_id, name):
