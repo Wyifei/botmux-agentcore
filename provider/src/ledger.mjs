@@ -11,6 +11,7 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { refreshingCredentials } from './credentials.mjs';
 
 const SAFE_ID_RE = /^[A-Za-z0-9._-]{1,200}$/;
 
@@ -108,7 +109,7 @@ export async function ledgerFromEnv(env = process.env) {
   const { DynamoDBClient } = await import('@aws-sdk/client-dynamodb');
   const lib = await import('@aws-sdk/lib-dynamodb');
   const doc = lib.DynamoDBDocumentClient.from(
-    new DynamoDBClient({ region: env.AWS_REGION || env.AWS_DEFAULT_REGION }),
+    new DynamoDBClient({ region: env.AWS_REGION || env.AWS_DEFAULT_REGION, credentials: refreshingCredentials() }),
     { marshallOptions: { removeUndefinedValues: true } },
   );
   return new DynamoLedger({ doc, table: env.AGENTCORE_LEDGER_TABLE, commands: lib });

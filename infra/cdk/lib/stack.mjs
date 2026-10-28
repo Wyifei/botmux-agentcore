@@ -252,19 +252,21 @@ export class BotmuxAgentCoreStack extends Stack {
       sid: 'InvokeGateway', actions: ['bedrock-agentcore:InvokeGateway'], resources: [gateway.attrGatewayArn],
     }));
     executionRole.addToPolicy(new iam.PolicyStatement({
-      // The same GitHub PAT, fetched for `git clone` with the workload access
-      // token the runtime mints per invocation (provider passes runtimeUserId).
+      // A separate read-only GitHub PAT for git (initial clone and the git
+      // credential helper), fetched with the workload access token the runtime
+      // mints per invocation (provider passes runtimeUserId). The CLI can read
+      // whatever git gets, so the Gateway's read-write PAT is never granted here.
       sid: 'GitCloneToken',
       actions: ['bedrock-agentcore:GetResourceApiKey'],
       resources: [
         `arn:aws:bedrock-agentcore:${this.region}:${this.account}:token-vault/default`,
         `arn:aws:bedrock-agentcore:${this.region}:${this.account}:workload-identity-directory/default`,
         `arn:aws:bedrock-agentcore:${this.region}:${this.account}:workload-identity-directory/default/workload-identity/*`,
-        c.githubPatProviderArn,
+        c.githubReadOnlyProviderArn,
       ],
     }));
     executionRole.addToPolicy(new iam.PolicyStatement({
-      sid: 'GitCloneTokenSecret', actions: ['secretsmanager:GetSecretValue'], resources: [c.githubPatSecretArn],
+      sid: 'GitCloneTokenSecret', actions: ['secretsmanager:GetSecretValue'], resources: [c.githubReadOnlySecretArn],
     }));
 
     // ── compute ──────────────────────────────────────────────────────────
@@ -307,7 +309,7 @@ export class BotmuxAgentCoreStack extends Stack {
         BOTMUX_METRICS_LOG_GROUP: metricsLogGroup.logGroupName,
         BOTMUX_GATEWAY_URL: gateway.attrGatewayUrl,
         BOTMUX_REGISTRY_ID: registry.attrRegistryId,
-        BOTMUX_GIT_CLONE_PROVIDER: c.githubPatProviderArn.split('/').pop(),
+        BOTMUX_GIT_CLONE_PROVIDER: c.githubReadOnlyProviderArn.split('/').pop(),
       },
     });
     // The role's policies must exist before AgentCore validates image access.

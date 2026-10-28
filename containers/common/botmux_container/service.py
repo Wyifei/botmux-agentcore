@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional, Protocol
 
 from .eventlog import TURN_ID_RE, EventLog
-from .repo import TokenFetcher, ensure_cloned
+from .repo import TokenFetcher, ensure_cloned, git_read_provider
 from .tools import ToolBridge
 
 log = logging.getLogger("botmux_container")
@@ -73,7 +73,10 @@ class Service:
         self._on_task_end = on_task_end
         self._tasks: dict[str, asyncio.Task] = {}
         self._emitters: dict[str, Emit] = {}
-        self.tools = ToolBridge(self._emitters.get)
+        # Token fetcher of the latest invocation: the workload access token it
+        # wraps is minted per invocation, and polls keep it fresh during a turn.
+        self._fetch_token: Optional[TokenFetcher] = None
+        self.tools = ToolBridge(self._emitters.get, local={"git_credential": self._git_credential})
 
     # ── paths ────────────────────────────────────────────────────────────
     @property
@@ -112,6 +115,8 @@ class Service:
         }.get(op)
         if handler is None:
             return _error("unsupported_op", f"unsupported op: {op}")
+        if fetch_token is not None:
+            self._fetch_token = fetch_token
         try:
             result = await handler(payload, {"runtime_session_id": runtime_session_id, "fetch_token": fetch_token})
         except OpError as e:
@@ -120,6 +125,18 @@ class Service:
             log.exception("op %s failed", op)
             return _error("internal_error", f"{type(e).__name__}: {e}"[:2000])
         return {"ok": True, "bootId": self.boot_id, **result}
+
+    async def _git_credential(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Read-only GitHub token for the git credential helper (bin/git-credential-botmux)."""
+        if body.get("protocol") != "https" or body.get("host") != "github.com":
+            return {"outcome": "rejected", "code": "unsupported_host", "message": "only https://github.com is served"}
+        if self._fetch_token is None:
+            return {"outcome": "rejected", "code": "no_token", "message": "no workload access token yet"}
+        try:
+            token = await self._fetch_token(git_read_provider())
+        except Exception as e:  # noqa: BLE001 - git just sees no credential
+            return {"outcome": "failed", "code": "token_fetch_failed", "message": f"{type(e).__name__}: {e}"[:300]}
+        return {"outcome": "completed", "username": "x-access-token", "password": token}
 
     # ── ops ──────────────────────────────────────────────────────────────
     async def _hello(self, p: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:

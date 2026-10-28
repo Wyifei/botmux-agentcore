@@ -5,9 +5,9 @@ description: Publish code changes from a read-only checkout as a GitHub branch a
 
 # Publish changes through the GitHub MCP tools
 
-In this environment `/mnt/workspace/project` is a **read-only clone**: `git push`
-has no credentials and always fails. All writes to GitHub go through the
-AgentCore Gateway, whose GitHub token never enters this machine. The tools are
+In this environment git has **read-only** GitHub credentials (clone, fetch and
+pull work; `git push` always fails). All writes to GitHub go through the
+AgentCore Gateway, whose read-write token never enters this machine. The tools are
 named `mcp__agentcore__github___<tool>`.
 
 ## Steps

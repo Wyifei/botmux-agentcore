@@ -1,7 +1,8 @@
 """Clone the session's repository into the workspace on first use.
 
-The token is the GitHub PAT held in AgentCore Identity (the same one the
-Gateway's GitHub MCP target uses). It is fetched with the workload access token
+The token is a read-only GitHub PAT held in AgentCore Identity (separate from
+the Gateway's read-write PAT, because the CLI can read whatever git is given).
+It is fetched with the workload access token
 the runtime mints for this invocation and passed to git as a one-shot HTTP
 header, so it is never written to .git/config or the environment. Writes back
 to GitHub go through the Gateway's GitHub MCP target.
@@ -21,6 +22,11 @@ BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]{1,200}$")
 CLONE_TIMEOUT_S = 180
 
 TokenFetcher = Callable[[str], Awaitable[str]]
+
+
+def git_read_provider() -> str:
+    """Identity API-key provider holding the read-only PAT used by git."""
+    return os.environ.get("BOTMUX_GIT_CLONE_PROVIDER", "botmux-github-readonly")
 
 
 def normalize_repository(raw: Any) -> Optional[dict[str, str]]:
@@ -55,7 +61,7 @@ async def ensure_cloned(project: Path, repository: Any, fetch_token: Optional[To
     if fetch_token is None:
         return {"status": "failed", "error": "no workload access token for this invocation (provider must pass runtimeUserId)"}
     try:
-        token = await fetch_token(os.environ.get("BOTMUX_GIT_CLONE_PROVIDER", "botmux-github-pat"))
+        token = await fetch_token(git_read_provider())
     except Exception as e:  # noqa: BLE001 - surfaced to the provider as a status
         return {"status": "failed", "error": f"could not fetch clone token: {type(e).__name__}: {e}"[:500]}
 

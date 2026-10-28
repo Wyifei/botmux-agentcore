@@ -16,6 +16,7 @@
   "dependencies": {
     "@aws-sdk/client-bedrock-agentcore": "3.1156.0",
     "@aws-sdk/client-dynamodb": "3.1156.0",
+    "@aws-sdk/credential-provider-node": "3.972.88",
     "@aws-sdk/lib-dynamodb": "3.1156.0",
     "@smithy/node-http-handler": "4.12.1"
   }

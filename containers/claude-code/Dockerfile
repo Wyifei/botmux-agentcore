@@ -18,13 +18,15 @@ RUN python -m venv /opt/mcp-proxy && /opt/mcp-proxy/bin/pip install --no-cache-d
 
 WORKDIR /app
 COPY claude-code/requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir -r /app/requirements.txt
+RUN pip install --no-cache-dir --timeout 60 --retries 5 -r /app/requirements.txt
 
 COPY common/botmux_container /app/botmux_container
 COPY common/otel-collector-config.yaml common/entrypoint.sh /app/
-COPY common/bin/botmux common/bin/mcp-proxy-lenient /usr/local/bin/
+COPY common/bin/botmux common/bin/mcp-proxy-lenient common/bin/git-credential-botmux /usr/local/bin/
 COPY claude-code/app.py claude-code/claude_driver.py /app/
-RUN chmod +x /app/entrypoint.sh /usr/local/bin/botmux
+# Plain `git clone/fetch/pull` against github.com get a read-only token.
+RUN chmod +x /app/entrypoint.sh /usr/local/bin/botmux /usr/local/bin/git-credential-botmux \
+    && git config --system credential.https://github.com.helper botmux
 
 ENV CLAUDE_CODE_USE_BEDROCK=1 \
     DISABLE_AUTOUPDATER=1 \

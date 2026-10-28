@@ -21,5 +21,7 @@ new BotmuxAgentCoreStack(app, 'BotmuxAgentCore', {
     githubTargetEnabled: ctx('githubTargetEnabled') === true,
     githubPatProviderArn: ctx('githubPatProviderArn'),
     githubPatSecretArn: ctx('githubPatSecretArn'),
+    githubReadOnlyProviderArn: ctx('githubReadOnlyProviderArn'),
+    githubReadOnlySecretArn: ctx('githubReadOnlySecretArn'),
   },
 });

@@ -7,6 +7,7 @@ import {
   StopRuntimeSessionCommand,
 } from '@aws-sdk/client-bedrock-agentcore';
 import { NodeHttpHandler } from '@smithy/node-http-handler';
+import { refreshingCredentials } from './credentials.mjs';
 
 /** A container op that answered with `{ ok: false }`. */
 export class ContainerOpError extends Error {
@@ -35,6 +36,7 @@ export class AgentCoreClient {
     if (!this.clients.has(region)) {
       this.clients.set(region, new BedrockAgentCoreClient({
         region,
+        credentials: refreshingCredentials(),
         maxAttempts: 1,
         // A cold `hello` provisions an EC2 instance (~55–100s, spike S1/S8b).
         requestHandler: new NodeHttpHandler({ requestTimeout: this.requestTimeoutMs, connectionTimeout: 30_000 }),
