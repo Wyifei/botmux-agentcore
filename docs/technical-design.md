@@ -155,7 +155,7 @@ botmux 不允许 `providerState` 里出现名字含 `token` 或 `secret` 的键�
 
 provider 用宿主机的默认凭证链（`@aws-sdk/credential-provider-node`）：在 botmux 主机上就是实例角色，在本机就是本机配置的凭证。每份凭证最多缓存 5 分钟（`src/credentials.mjs`）。默认凭证链对没有过期时间的凭证（比如 `aws configure` 写入的临时 key）会永久缓存，用户在终端里刷新凭证后，长时间运行的 provider 仍会一直用过期的那份。
 
-## 3. Claude Code 容器
+## 3. 容器：Claude Code 和 Codex
 
 ### 3.1 镜像
 
@@ -292,6 +292,71 @@ loop:
 
 **CLI 自带的 metrics**：CLI 的 OTLP metrics 只发往容器内的 otelcol（`127.0.0.1:4318`），日志事件和 trace 导出都关掉。otelcol 用执行角色签名，同时写 EMF（命名空间 `botmux-agentcore/CodingAgents`）和 CloudWatch 的 OTLP metrics 端点（Coding Agent Insights）。邮箱形状的 `user.id` 会被复制成 `user.email`。
 
+### 3.10 Codex 驱动
+
+`containers/codex/codex_driver.py`。镜像（`containers/codex/Dockerfile`）和 Claude Code 的结构相同：一样的容器服务、otelcol、MCP 代理、`botmux` 命令和 git 凭证 helper。区别只有两点：CLI 换成固定版本、校验过 sha256 的 Codex 二进制（官方 musl 静态构建），以及 `CODEX_HOME=/mnt/workspace/.codex`。
+
+**每轮一个进程**：第一轮运行 `codex exec --json`，之后每轮运行 `codex exec resume <thread_id>`。提示词从 stdin 传入，所以不受命令行参数长度的限制。固定参数：
+- `--dangerously-bypass-approvals-and-sandbox`：无人值守运行，实例本身就是隔离边界；
+- `--skip-git-repo-check`；
+- `-C /mnt/workspace/project`。
+
+**配置**：每轮开始前重写 `CODEX_HOME/config.toml`：
+
+| 配置项 | 值 |
+|---|---|
+| 模型 | 默认 `model_provider = "amazon-bedrock"`。Codex 内置这个 provider，用默认凭证链做 SigV4 签名，调用 `bedrock-mantle.<codexModelRegion>.api.aws` 上的 OpenAI Responses 接口。执行角色需要 `bedrock-mantle:CreateInference` 等权限，它和 `bedrock:InvokeModel` 是两套不同的权限 |
+| 远程运行说明 | `developer_instructions`，内容和 Claude Code 的相同。不写进仓库里的 `AGENTS.md` |
+| MCP | `[mcp_servers.agentcore]` 指向 `mcp-proxy-lenient`。Codex 只给 MCP 子进程传一个很小的固定环境（HOME、PATH 等），所以要用 `env_vars` 按名字转发 AWS 的凭证和区域变量，否则代理没法签名、启动失败。值不写进配置文件 |
+| 遥测 | `[otel]` 只导出 metrics，发往容器内的 otelcol；日志事件和 trace 都关闭 |
+
+**事件映射**：
+
+| Codex 事件 | 容器事件 |
+|---|---|
+| `thread.started` | `thread`，也就是 `agentThreadId` |
+| `item.completed` 中的 `agent_message` | `progress`；最后一条作为 `final` 的正文 |
+| `item.started` / `item.completed` 中的 `command_execution`、`mcp_tool_call`、`file_change`、`web_search` | `tool` / `tool_result`，工具名分别是 `shell`、`mcp__<server>__<tool>`、`apply_patch`、`web_search` |
+| `turn.completed` | 用量（见下） |
+| `turn.failed` / 进程异常退出 | `failure` |
+| `reasoning`、`todo_list`、警告 | 不显示 |
+
+**用量**：`turn.completed` 里的 `usage` 是整个会话的累计值，不是这一轮的值。实测第三轮的输入 45936 = 第二轮的 34389 + 11547。所以驱动把每个会话上一轮的累计值记在 `.botmux/codex-usage.json` 里，用相减的差值作为这一轮的用量：
+- `input_tokens` 包含缓存的部分；
+- `cached_input_tokens` 对应缓存读，`cache_write_input_tokens` 对应缓存写；
+- 累计值变小了，说明是新会话，就直接用当前值。
+
+Codex 不报告上下文窗口的占用，所以不填 `context`。
+
+**中断**：发 SIGINT。Codex 收到后直接退出，不发 `turn.completed` 也不发 `turn.failed`，所以由驱动发 `failure`（`cancelled`）收尾。`codex exec` 不支持一轮进行中再塞消息，所以驱动没有实现 `inject`，Web 终端里回车插话会提示没送达。
+
+**trace**：Codex 没有 OpenInference 插桩，驱动自己生成 span：一个 AGENT span（`Codex.exec`）包住整轮，每个工具调用一个 TOOL span，都挂在 `botmux.turn` 下面。控制台汇总用的 CLIENT span 照常由 `turn_trace.py` 根据收尾事件的用量补上。
+
+**日志**：Codex 的 stderr 逐行以 `[codex]` 开头写进容器日志，同时保留最后 20 行，用在失败信息里。
+
+### 3.11 客户自己的模型后端（模型代理）
+
+默认两种 CLI 都用执行角色调用 Bedrock。配置了 `botmux:<agent>ModelBackend` 后，runtime 会多出几个环境变量：`BOTMUX_MODEL_BACKEND_URL`、`_KIND`、`_CREDENTIAL`（Identity 里 API key 凭证的名字），以及可选的 `_AUTH_HEADER`、`_AUTH_PREFIX`。容器服务据此在 `127.0.0.1:8765` 启动一个代理（`common/botmux_container/model_proxy.py`）：
+
+```
+CLI ──(占位 key)──▶ 127.0.0.1:8765 代理 ──(真实 key)──▶ 客户后端
+                         ▲
+                服务进程从 AgentCore Identity 取 key（最多缓存 5 分钟；后端返回 401/403 时清空缓存）
+```
+
+- **CLI 那一侧**：
+  - Claude Code 设置 `ANTHROPIC_BASE_URL`、占位的 `ANTHROPIC_API_KEY`，以及 `CLAUDE_CODE_USE_BEDROCK=0`；
+  - Codex 写一个 `model_provider = "botmux-backend"`（`wire_api = "responses"`，`env_key` 指向占位 key）。Codex 0.166 已经不再支持 `wire_api = "chat"`。
+- **透明转发**：请求的方法、路径、查询参数、请求体和所有请求头（包括 `anthropic-beta`、`anthropic-version`、`openai-beta`）都原样转发，响应（包括 SSE 流）按原始字节回传，不做解码。代理只做三件事：
+  - 去掉 CLI 发来的凭证头（`authorization`、`x-api-key`、`api-key`），换成真实 key；
+  - 去掉逐跳头（hop-by-hop headers）；
+  - 改写 `Host`。
+
+  所以 CLI 升级、新增 beta 头都不需要改代理。
+- **不抢信号**：代理是服务进程里的第二个 uvicorn 服务器，关掉了它的 `capture_signals`，SIGTERM 仍由 AgentCore 应用自己处理。
+- **安全边界**：key 不出现在 CDK 配置、CloudFormation 模板、runtime 环境变量、磁盘和 CLI 的环境里。模型运行的命令可以通过这个本地代理调用后端，但拿不到 key，用量要靠后端自己限额。
+- **部署时校验**：类型不匹配时部署直接报错（Claude Code 必须是 `anthropic`，Codex 必须是 `openai-responses`）。驱动启动时也会再检查一次。
+
 ## 4. 基础设施
 
 一个 CDK 栈 `BotmuxAgentCore`（`infra/cdk/lib/stack.mjs`）。
@@ -305,7 +370,9 @@ loop:
 | Gateway 角色 | 取**读写** PAT、调用 Registry MCP |
 | 日志 | 运行时日志组和 CLI metrics 日志组用同一把 KMS 密钥，统一设置保留期；运行时日志组可能已由 AgentCore 创建，所以用自定义资源"不存在才创建" |
 | 回收 | DynamoDB 回收记录表（按 runtimeSessionId，开启 PITR，删除栈时保留）+ 每小时运行的 Lambda + 三个告警 |
-| provider 权限 | 托管策略和可 assume 的角色：调用 runtime、`StopRuntimeSession`、删除本 capacity provider 的会话、读写回收记录表 |
+| Codex（可选，`botmux:codexEnabled`） | 自己的镜像（ECR `botmux/codex`）、capacity provider（`botmux_codex_cp`）和 runtime（`botmux_codex`）；共用 VPC、执行角色、Gateway、Registry、Identity、回收记录表和回收 Lambda。镜像源码各自排除另一个 CLI 的目录，所以改一个不会让另一个重建。执行角色多了 `bedrock-mantle:*Inference` 等权限 |
+| 客户模型后端（可选） | 执行角色只能对配置的凭证执行 `GetResourceApiKey`，只能读对应的 secret |
+| provider 权限 | 托管策略和可 assume 的角色：调用所有 runtime、`StopRuntimeSession`、删除所有 capacity provider 下的会话、读写回收记录表 |
 | botmux 主机（可选，`botmux:hostEnabled`） | 见下文 |
 
 **botmux 主机**（`BotmuxAgentCoreStack.botmuxHost`）：在 AWS 上跑 botmux 和 provider，调用链变成"飞书 ⇄ botmux（EC2）⇄ provider ⇄ AgentCore"。
@@ -339,7 +406,7 @@ loop:
 
 | 能力 | 原生（同机） | AgentCore 远端 | 原因 / 说明 |
 |---|---|---|---|
-| 支持的 CLI | 20 多种适配器 | 只有 Claude Code | Codex 容器是第二期 |
+| 支持的 CLI | 20 多种适配器 | Claude Code 和 Codex | 其他 CLI 见 `extending.md` |
 | 隔离 | 所有会话共用一台机器和一套文件系统 | 每个话题一台 EC2 和一块 EBS 卷 | 话题之间互不影响，实例是隔离边界 |
 | 启动延迟 | 秒级 | 新话题，以及空闲停机后的第一条消息，大约 55–100 秒 | 要开一台 EC2 并挂卷 |
 | 流式卡片 | 进度、终端截图原样回传 | 进度、工具调用和结果、token 用量、上下文占用都有；截图是 provider 渲染的画面 | 远端是无界面模式，没有真实终端 |

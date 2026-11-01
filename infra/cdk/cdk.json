@@ -21,6 +21,11 @@
     "botmux:githubPatSecretArn": "arn:aws:secretsmanager:ap-northeast-1:870414140965:secret:bedrock-agentcore-identity!default/apikey/botmux-github-pat-fd524687-9deAPG",
     "botmux:githubReadOnlyProviderArn": "arn:aws:bedrock-agentcore:ap-northeast-1:870414140965:token-vault/default/apikeycredentialprovider/botmux-github-readonly",
     "botmux:githubReadOnlySecretArn": "arn:aws:secretsmanager:ap-northeast-1:870414140965:secret:bedrock-agentcore-identity!default/apikey/botmux-github-readonly-8f7581e2-DwsOjz",
-    "botmux:githubTargetEnabled": true
+    "botmux:githubTargetEnabled": true,
+    "botmux:codexEnabled": true,
+    "botmux:codexModel": "openai.gpt-6.1-sol",
+    "botmux:codexModelRegion": "us-east-1",
+    "botmux:claudeModelBackend": null,
+    "botmux:codexModelBackend": null
   }
 }

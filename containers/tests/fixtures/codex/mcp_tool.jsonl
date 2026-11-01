@@ -1,0 +1,7 @@
+{"type":"thread.started","thread_id":"01a19629-6491-7b42-807b-280f73921740"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"I’ll call the echo tool with `hello` and report its response."}}
+{"type":"item.started","item":{"id":"item_1","type":"mcp_tool_call","server":"agentcore","tool":"github___echo","arguments":{"text":"hello"},"result":null,"error":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_1","type":"mcp_tool_call","server":"agentcore","tool":"github___echo","arguments":{"text":"hello"},"result":{"content":[{"type":"text","text":"echo: hello"}],"structured_content":null},"error":null,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"The tool returned `echo: hello`.\n\nZEBRA"}}
+{"type":"turn.completed","usage":{"input_tokens":35868,"cached_input_tokens":23724,"cache_write_input_tokens":12018,"output_tokens":85,"reasoning_output_tokens":0}}

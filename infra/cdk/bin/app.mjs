@@ -4,6 +4,8 @@ import { BotmuxAgentCoreStack } from '../lib/stack.mjs';
 
 const app = new App();
 const ctx = key => app.node.tryGetContext(`botmux:${key}`);
+// Objects in cdk.json; JSON strings when given with `cdk deploy -c botmux:x='{...}'`.
+const ctxObject = key => { const v = ctx(key); return typeof v === 'string' ? JSON.parse(v) : (v ?? null); };
 
 new BotmuxAgentCoreStack(app, 'BotmuxAgentCore', {
   env: { account: ctx('account'), region: ctx('region') },
@@ -18,6 +20,14 @@ new BotmuxAgentCoreStack(app, 'BotmuxAgentCore', {
     staleDays: ctx('staleDays'),
     logRetentionDays: ctx('logRetentionDays'),
     hostEnabled: ctx('hostEnabled') !== false,
+    codexEnabled: ctx('codexEnabled') !== false,
+    claudeModelBackend: ctxObject('claudeModelBackend'),
+    codexModelBackend: ctxObject('codexModelBackend'),
+    codexModel: ctx('codexModel') ?? 'openai.gpt-6.1-sol',
+    codexModelRegion: ctx('codexModelRegion') ?? 'us-east-1',
+    codexInstanceTypes: ctx('codexInstanceTypes') ?? ctx('instanceTypes'),
+    codexWorkspaceGiB: ctx('codexWorkspaceGiB') ?? ctx('workspaceGiB'),
+    codexInstanceIdleSeconds: ctx('codexInstanceIdleSeconds') ?? ctx('instanceIdleSeconds'),
     hostInstanceType: ctx('hostInstanceType') ?? 't4g.large',
     hostVolumeGiB: ctx('hostVolumeGiB') ?? 30,
     botmuxVersion: ctx('botmuxVersion') ?? '',

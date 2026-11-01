@@ -1,10 +1,15 @@
-# 扩展：把其他 CLI 接成远端运行（Codex、OpenCode）
+# 扩展：把其他 CLI 接成远端运行
 
-本仓库目前只把 Claude Code 封装成了 AgentCore Runtime。本文说明换成 Codex、OpenCode 这类编码 CLI 时，整套方案里哪些部分能原样复用，哪些要新写或修改，以及按什么顺序做。
+本仓库已经把 **Claude Code** 和 **Codex** 封装成了 AgentCore Runtime。Codex 就是按本文的方法接进来的。本文说明再接入一种编码 CLI（比如 OpenCode）时：
+- 整套方案里哪些部分能原样复用，哪些要新写或修改；
+- 每种 CLI 要回答的 7 个问题；
+- 按什么顺序做。
 
-实现细节见 [`technical-design.md`](technical-design.md)。
+实现细节见 [`technical-design.md`](technical-design.md)：Claude Code 驱动在 §3.5，Codex 驱动在 §3.10，模型代理在 §3.11。
 
-> 关于本文里 Codex 和 OpenCode 的接口：它们迭代很快，本项目没有实测过。这里写的命令、事件名和配置项都标了"需确认"，动手前请对照当时版本的官方文档和实际输出逐一核对。阶段 0 对 Codex 的验证（PLAN.md 的 S5）也还没做。
+> **Codex 那一列是实测过的**（codex-cli 0.166.0，2026-11-01，本机加 AgentCore 端到端）。**OpenCode 那一列没有实测过**，CLI 迭代很快，动手前请对照当时版本的官方文档和实际输出逐项核对。
+
+**接入 Codex 的实际工作量**：新增 `containers/codex/`（驱动、`app.py`、Dockerfile），CDK 里加一组 Codex 资源，`configure-bot.sh` 加 `--agent codex`。provider 一行没改。`containers/common/` 只加了一个共用的技能同步函数和模型代理（两种 CLI 都在用）。
 
 ## 1. 分层：哪些和 CLI 无关
 
@@ -83,21 +88,22 @@ class MyCliDriver:
 
 ## 4. 每种 CLI 要解决的问题
 
-下面 7 项是每接一种 CLI 都要逐项回答的问题。第一列是 Claude Code 现在的做法，后两列是 Codex、OpenCode 的候选方案（都需确认）。
+下面 7 项是每接一种 CLI 都要逐项回答的问题。前两列是 Claude Code 和 Codex 现在的做法，最后一列是 OpenCode 的候选方案（需确认）。
 
-| 问题 | Claude Code（已实现） | Codex（需确认） | OpenCode（需确认） |
+| 问题 | Claude Code（已实现） | Codex（已实现、实测） | OpenCode（未实测，需确认） |
 |---|---|---|---|
-| 4.1 怎么无界面地跑一轮 | Claude Agent SDK 的 `ClaudeSDKClient`（stream-json） | `codex exec --json`（输出 JSONL 事件），或 `codex app-server`（JSON-RPC，长连接） | `opencode serve` 起本地 HTTP 服务，用它的 SDK / HTTP 接口创建会话、发消息、订阅事件流；或者 `opencode run`（一次性） |
-| 4.2 怎么接续上一轮 | `resume=<session_id>`，对话记录在 `CLAUDE_CONFIG_DIR`（卷上） | `codex exec resume <thread_id>`；`CODEX_HOME=/mnt/workspace/.codex` 放在卷上 | 指定已有会话 ID 继续；数据目录要指到 `/mnt/workspace` 下 |
-| 4.3 远程运行说明怎么注入 | `system_prompt` 预设 + `append` | 配置里的开发者指令，或工作区里的 `AGENTS.md` | agent 配置里的 prompt / instructions |
-| 4.4 权限和环境变量 | `bypassPermissions` + `IS_SANDBOX=1`；子进程环境里带 `BOTMUX_TURN_ID`，清空 `PYTHONPATH` | 关闭审批和沙箱（实例本身就是隔离边界）；子进程环境同左 | 权限配置里全部放行；子进程环境同左 |
-| 4.5 怎么接 Bedrock | `CLAUDE_CODE_USE_BEDROCK=1`，执行角色的凭证 | `config.toml` 里配置走 AWS 认证的 model provider | 内置的 Amazon Bedrock provider（默认凭证链） |
-| 4.6 MCP 和技能 | `mcp_servers` 选项；技能目录 `$CLAUDE_CONFIG_DIR/skills` | `config.toml` 的 `[mcp_servers.agentcore]`（stdio）；技能目录看 Codex 当前是否支持 | 配置里的 MCP（local / stdio）；技能目录看 OpenCode 当前是否支持 |
-| 4.7 中途插话、中断、上下文占用 | `query()` / `interrupt()` / `get_context_usage()` | `exec` 模式只能发 SIGINT 中断，不能插话；`app-server` 有中断接口，插话和 token / 窗口通知要看版本 | 中断会话（abort）；插话可以在当前回复结束后再发一条消息；上下文占用看接口是否返回 |
+| 4.1 怎么无界面地跑一轮 | Claude Agent SDK 的 `ClaudeSDKClient`（stream-json） | `codex exec --json`，每轮一个进程，输出 JSONL 事件；提示词从 stdin 传（参数写 `-`） | `opencode serve` 起本地 HTTP 服务，用它的 SDK / HTTP 接口创建会话、发消息、订阅事件流；或者 `opencode run`（一次性） |
+| 4.2 怎么接续上一轮 | `resume=<session_id>`，对话记录在 `CLAUDE_CONFIG_DIR`（卷上） | `codex exec resume <thread_id>`，`CODEX_HOME=/mnt/workspace/.codex` 放在卷上 | 指定已有会话 ID 继续；数据目录要指到 `/mnt/workspace` 下 |
+| 4.3 远程运行说明怎么注入 | `system_prompt` 预设 + `append` | `config.toml` 的 `developer_instructions` | agent 配置里的 prompt / instructions |
+| 4.4 权限和环境变量 | `bypassPermissions` + `IS_SANDBOX=1`；子进程环境里带 `BOTMUX_TURN_ID`，清空 `PYTHONPATH` | `--dangerously-bypass-approvals-and-sandbox`；子进程环境同左，并去掉 `OTEL_*` | 权限配置里全部放行；子进程环境同左 |
+| 4.5 怎么接 Bedrock | `CLAUDE_CODE_USE_BEDROCK=1`，执行角色的凭证 | 内置的 `amazon-bedrock` provider，用 SigV4 调用 `bedrock-mantle` 上的 Responses 接口。模型 ID 不带区域前缀（`openai.gpt-6.1-sol`）；东京暂时没有 GPT 系列，默认用 us-east-1。IAM 权限是 `bedrock-mantle:CreateInference` 等 | 内置的 Amazon Bedrock provider（默认凭证链） |
+| 4.6 MCP 和技能 | `mcp_servers` 选项；技能目录 `$CLAUDE_CONFIG_DIR/skills` | `[mcp_servers.agentcore]`（stdio）。**MCP 子进程只拿到很小的固定环境，要用 `env_vars` 按名字转发 AWS 凭证**。技能目录 `$CODEX_HOME/skills` | 配置里的 MCP（local / stdio）；技能目录看 OpenCode 当前是否支持 |
+| 4.7 中途插话、中断、上下文占用 | `query()` / `interrupt()` / `get_context_usage()` | 不能插话；SIGINT 中断后进程直接退出，不发收尾事件；不报告上下文占用。用量是会话累计值，要和上一轮相减 | 中断会话（abort）；插话可以在当前回复结束后再发一条消息；上下文占用看接口是否返回 |
+| 自定义模型后端 | Anthropic 兼容（`ANTHROPIC_BASE_URL`） | 只支持 Responses 兼容（`wire_api = "chat"` 已不再支持） | 看它支持哪些 provider 类型 |
 
 ### 4.1 无界面运行和事件映射
 
-驱动的核心是把 CLI 的输出映射成 §3.2 的事件。以 `codex exec --json` 为例（事件名需确认）：
+驱动的核心是把 CLI 的输出映射成 §3.2 的事件。以 `codex exec --json` 为例（已实测，完整映射见技术设计 §3.10，录下的真实输出在 `containers/tests/fixtures/codex/`）：
 
 | CLI 输出 | 映射成 |
 |---|---|

@@ -1,0 +1,4 @@
+{"type":"thread.started","thread_id":"01a1962a-82cc-7c20-9706-075f341794e8"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"I’ll run the command and wait for it to finish."}}
+{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"/bin/zsh -lc 'python3 -c \"import time; [print(i, flush=True) or time.sleep(3) for i in range(20)]\"'","aggregated_output":"","exit_code":null,"status":"in_progress"}}

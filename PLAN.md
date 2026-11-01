@@ -285,6 +285,13 @@ botmux-agentcore/
   - provider：声明 `terminal_*`、`turn_recovery`、`session_tool_schedule_actor`、`outbound_message_final`。只在 bot 的 `requiredCapabilities` 也列出时才发 final 型 outbound、schedule 工具和 Actor，否则在本地拒绝，避免 botmux 判定协议错误。
   - 还没在飞书里实测：恢复（杀掉 provider）、Web 终端插话和停止、Actor、`--final`。需要先给测试 bot 配上 `requiredCapabilities`（见 `examples/bots.json.example`）并重启 daemon。
 
+### 9.4 Codex 和客户模型后端（2026-11-01，分支 `feat/codex-remote`）
+
+- **Codex 已接入**：新增 `containers/codex/`（`codex exec --json` 驱动）和 CDK 里的 `botmux_codex` runtime 及 capacity provider，`configure-bot.sh --agent codex`，主机上用 `codex-remote` 启动。阶段 0 的 S5 在本机完成；AgentCore 上的端到端测试通过：默认场景（两轮对话，第二轮记得第一轮）和 `tools` 场景（`botmux` 命令、Gateway 的 36 个 MCP 工具、Registry 搜索）。
+- **Codex 的已知差异**：模型默认在 us-east-1 调用（东京的 bedrock-mantle 暂时没有 GPT 系列）；不报告上下文占用；不能插话；用量是会话累计值，要相减。
+- **客户自己的模型后端**：容器内透明代理加 AgentCore Identity，见技术设计 §3.11。单元测试覆盖了 beta 头透传、流式回传、key 缓存和 401 后刷新；**还没有接真实的客户后端做端到端测试**。
+- Claude Code 的回归测试通过：默认场景的用量和上下文占用都和改动前一致。
+
 ## 10. 下一步
 
 按"收益 / 工作量"排序。前提仍然是 D1：**botmux 核心不改**。下面的项只改本仓库（provider、容器、CDK），以及 `bots.json` 里 `remoteRunner.requiredCapabilities` 的配置。

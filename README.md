@@ -1,12 +1,15 @@
 # botmux × Amazon Bedrock AgentCore
 
-让 botmux 的每个飞书话题在 **Amazon Bedrock AgentCore Runtime（Instances 计算类型）** 上各自运行一个 Claude Code。每个话题有一台独立的 EC2 实例和一块持久的 EBS 工作区，每一轮对话的 trace 和 token 用量都能在 CloudWatch 里看到。botmux 本身跑在 AWS 上的一台 EC2 里，也可以继续跑在本机。
+让 botmux 的每个飞书话题在 **Amazon Bedrock AgentCore Runtime（Instances 计算类型）** 上各自运行一个编码 CLI：**Claude Code** 或 **Codex**。每个话题有一台独立的 EC2 实例和一块持久的 EBS 工作区，每一轮对话的 trace 和 token 用量都能在 CloudWatch 里看到。
+
+- **模型**：默认通过 Bedrock 调用。Claude Code 用 Anthropic 模型；Codex 用 Bedrock 上的 OpenAI 模型。也可以改接客户自己的模型后端（见[使用自己的模型后端](#使用自己的模型后端可选)）。
+- **botmux**：跑在 AWS 上的一台 EC2 里，也可以继续跑在本机。
 
 | 文档 | 内容 |
 |---|---|
 | 本文 | 架构、使用方式、运行参数、前置条件、部署 |
-| [`docs/technical-design.md`](docs/technical-design.md) | 实现细节：Remote Runner provider、Claude Code 容器、可观测性，以及和原生 botmux 的功能差异 |
-| [`docs/extending.md`](docs/extending.md) | 把 Codex、OpenCode 等其他 CLI 接成远端运行：哪些能复用，哪些要改 |
+| [`docs/technical-design.md`](docs/technical-design.md) | 实现细节：Remote Runner provider、Claude Code 和 Codex 容器、模型代理、可观测性，以及和原生 botmux 的功能差异 |
+| [`docs/extending.md`](docs/extending.md) | 再接入其他 CLI（比如 OpenCode）：哪些能复用，哪些要改；Codex 是怎么接进来的 |
 | [`PLAN.md`](PLAN.md) | 设计决策、进度和待办 |
 | [`docs/spike-results.md`](docs/spike-results.md) | 阶段 0 对 AgentCore 行为的实测 |
 
@@ -17,7 +20,8 @@
                                               │ InvokeAgentRuntime（每个话题一个会话）
                                               ▼
               AgentCore Runtime（Instances）：每个话题一台 EC2 + 一块 EBS 卷（/mnt/workspace）
-                └─ 容器：Claude Code（经 Claude Agent SDK 驱动）─▶ Bedrock 模型
+                └─ 容器：Claude Code（botmux_claude_code）或 Codex（botmux_codex）
+                     ├─ 模型：Bedrock；或经容器内的代理接客户自己的后端
                      ├─ AgentCore Gateway ─▶ GitHub MCP（建分支、提交、开 PR）、Agent Registry MCP
                      ├─ git：只读 GitHub 凭证（clone、fetch、pull）
                      └─ botmux 命令：发进度和图片、查历史、定时任务（经 provider 回到 botmux）
@@ -27,7 +31,7 @@
 |---|---|
 | botmux 主机 | 一台 EC2，运行 botmux daemon 和 provider。没有公网 IP，不开入站端口，用 SSM Session Manager 登录 |
 | provider | botmux 的 `remote-runner` 后端。botmux 为每个会话启动一个 provider 进程，由它把对话转给 AgentCore |
-| AgentCore Runtime | 每个话题一个会话，即一台 EC2 实例和一块 EBS 卷。卷上保存代码、对话记录和技能 |
+| AgentCore Runtime | 每种 CLI 一个 runtime：`botmux_claude_code` 和 `botmux_codex`，各有自己的 capacity provider。每个话题一个会话，即一台 EC2 实例和一块 EBS 卷，卷上保存代码、对话记录和技能 |
 | Gateway | 给 Claude 提供 GitHub 和 Registry 两组 MCP 工具。有写权限的 GitHub token 只放在 Gateway 里，不进容器 |
 | Agent Registry | 存放审批过的技能和 MCP 目录。已审批的技能每轮自动装进 Claude Code |
 | 回收记录表 + 回收 Lambda | 记录每个会话的状态，会话关闭满 7 天后删除它的实例和卷 |
@@ -42,6 +46,13 @@
 - **Web 终端**：实时查看这一轮的画面；一轮进行中可以插话，也可以停止当前这一步。
 - **botmux 命令**：Claude 可以发进度消息和图片（最多 4 张）、@人、读群聊历史、管理定时任务，也可以发带图的最终回复。
 - **重启不丢结果**：botmux 或 provider 重启时，正在执行的那一轮会被接回来，结果照常回到话题里。
+
+**Codex 和 Claude Code 的区别**：上面这些 Codex 都支持，只有三项不同：
+- 卡片上不显示上下文占用，因为 Codex 不提供这个数据；
+- Web 终端里不能插话，只能用 Ctrl+C / Esc 停止当前这一步；
+- trace 里的工具调用 span 由驱动根据 Codex 的事件生成，而不是由 OpenInference 插桩生成。
+
+一个飞书 bot 只对应一种 CLI。两种都要用，就建两个 bot。
 
 和原生 botmux（CLI 和 botmux 跑在同一台机器上）相比，有些功能用不了，比如零注入、担任编排者、语音总结、卡片上的停止按钮、`/adopt`。完整对照见 [技术设计 §5](docs/technical-design.md#5-和原生-botmux-的功能差异)。
 
@@ -99,7 +110,8 @@ Claude 的工作目录是 `/mnt/workspace/project`。配置了 `AGENTCORE_GIT_RE
 |---|---|
 | AWS 账号和部署权限 | 部署时会创建 IAM 角色、VPC、EC2、ECR、CodeBuild、Lambda、DynamoDB、KMS、S3 和 AgentCore 资源，建议用有管理员权限的身份部署 |
 | 区域 | 区域里要同时有 AgentCore Runtime（含 Instances 计算类型）、Gateway、Identity 和 Agent Registry。默认是东京 `ap-northeast-1`，新加坡没有 Agent Registry |
-| Bedrock 模型权限 | 运行时调用的模型 `global.anthropic.claude-sonnet-5-5`（`botmux:model`）在该区域可用，且账号已开通 |
+| Bedrock 模型权限 | Claude Code：模型 `global.anthropic.claude-sonnet-5-5`（`botmux:model`）在部署区域可用，且账号已开通。Codex：OpenAI 模型 `openai.gpt-6.1-sol`（`botmux:codexModel`）在 `botmux:codexModelRegion` 可用 |
+| Codex 的模型区域 | Codex 通过 Bedrock 的 OpenAI 兼容接口（`bedrock-mantle`）调用模型。截至 2026-11-01，东京的这个接口还没有 GPT 系列模型，所以默认用 **us-east-1**：**提示词和代码会发到 us-east-1 处理**。有数据驻留要求时，要改 `botmux:codexModelRegion`，或者改用自己的模型后端 |
 | CloudWatch Transaction Search | 在 CloudWatch 控制台的 Application Signals → Transaction Search 里启用。启用后，trace 会写进 CloudWatch Logs，GenAI Observability 才能显示 trace。每个账号和区域只需设置一次 |
 | CDK bootstrap | 目标账号和区域执行过 `cdk bootstrap`（见部署第 3 步） |
 
@@ -177,6 +189,9 @@ read -s GH_PAT && aws bedrock-agentcore-control create-api-key-credential-provid
 | `botmux:githubPatProviderArn` / `botmux:githubPatSecretArn` | 读写 PAT | |
 | `botmux:githubReadOnlyProviderArn` / `botmux:githubReadOnlySecretArn` | 只读 PAT | |
 | `botmux:githubTargetEnabled` | 是否创建 Gateway 的 GitHub 目标 | `true` |
+| `botmux:codexEnabled` | 是否部署 Codex 的 runtime | `true` |
+| `botmux:codexModel` / `botmux:codexModelRegion` | Codex 的默认模型和调用区域 | `openai.gpt-6.1-sol` / `us-east-1` |
+| `botmux:claudeModelBackend` / `botmux:codexModelBackend` | 客户自己的模型后端，`null` 表示用 Bedrock。见[使用自己的模型后端](#使用自己的模型后端可选) | `null` |
 | `botmux:hostEnabled` | 是否创建 botmux 主机 | `true` |
 | `botmux:hostInstanceType` / `botmux:hostVolumeGiB` | botmux 主机的规格和根卷大小 | `t4g.large` / `30` |
 | `botmux:botmuxVersion` | 主机上安装的 botmux 版本，留空表示最新版 | `""` |
@@ -237,12 +252,15 @@ botmux setup
 **第 2 步：把这个 bot 接到 AgentCore。**
 
 ```bash
-configure-bot.sh                              # 或者：configure-bot.sh --git-repo owner/repo
+configure-bot.sh                              # 接 Claude Code
+configure-bot.sh --agent codex                # 接 Codex
+configure-bot.sh --git-repo owner/repo        # 同时设置新话题自动 clone 的仓库
 ```
 
 `botmux setup` 只生成飞书应用的基本配置，它不知道 provider 在哪，也不知道要连哪个 AgentCore runtime。这一步由脚本 `configure-bot.sh` 完成：
 - **选 bot**：自动选中 `cliId` 为 `remote-runner` 的 bot，或者 `bots.json` 里唯一的 bot。有多个候选时，脚本会列出来，请用 `--app-id cli_xxx` 指定。
 - **读部署信息**：从这次部署的 CloudFormation 栈读出 runtime ARN、capacity provider ID 和回收记录表，不需要手工填写。
+- **选 CLI**：`--agent claude`（默认）或 `--agent codex`，决定连哪个 runtime。`bots.json` 和 botmux 日志里显示的启动命令分别是 `claude-remote` 和 `codex-remote`。
 - **改配置**：先备份 `bots.json`，再写入 `backendType`、`cliPathOverride`、`remoteRunner`、`env`。飞书凭证、`allowedUsers`、你自己加的 env 变量都会保留。
 - **重启**：最后启动或重启 botmux。
 
@@ -309,6 +327,52 @@ Web 终端也一样：转发卡片链接里的端口，再把链接里的主机�
 
 Registry ID 默认从 `infra/cdk/outputs.json` 读取。同名技能已经存在时，脚本会原地更新并重新审批，不会产生重复记录。
 
+### 使用自己的模型后端（可选）
+
+默认情况下，两种 CLI 都用 runtime 的 IAM 角色调用 Bedrock。如果要改用客户自己的模型服务（一个 URL 加一个访问 key），按下面三步配置：
+
+1. **把 key 存进 AgentCore Identity**。和 GitHub PAT 的做法一样，在自己的终端里用 `read -s` 输入：
+
+   ```bash
+   read -s LLM_KEY && aws bedrock-agentcore-control create-api-key-credential-provider \
+     --name customer-llm-key --api-key "$LLM_KEY" --region ap-northeast-1 && unset LLM_KEY
+   ```
+
+2. **在 `cdk.json` 里填后端信息**，每种 CLI 单独配置：
+
+   ```json
+   "botmux:claudeModelBackend": {
+     "url": "https://llm.example.com",
+     "kind": "anthropic",
+     "credentialProviderArn": "<上一步返回的 credentialProviderArn>",
+     "credentialSecretArn": "<上一步返回的 apiKeySecretArn>"
+   },
+   "botmux:codexModelBackend": {
+     "url": "https://llm.example.com/v1",
+     "kind": "openai-responses",
+     "credentialProviderArn": "...",
+     "credentialSecretArn": "..."
+   }
+   ```
+
+   | 字段 | 说明 |
+   |---|---|
+   | `kind` | Claude Code 只支持 `anthropic`（Anthropic Messages 兼容），Codex 只支持 `openai-responses`（OpenAI Responses 兼容）。填错时部署会直接报错 |
+   | `url` | 后端地址，CLI 请求的路径会接在它后面：Claude Code 请求 `/v1/messages`，所以 `url` 不带 `/v1`；Codex 请求 `/responses`，所以 `url` 要带上 `/v1` 这类前缀 |
+   | `authHeader` / `authPrefix`（可选） | key 放在哪个请求头。默认 `anthropic` 用 `x-api-key`，`openai-responses` 用 `Authorization: Bearer <key>` |
+
+   同时把 `botmux:model` / `botmux:codexModel` 改成后端认识的模型名。
+
+3. **重新部署**：`cdk deploy`。
+
+**key 是怎么保护的**：
+- key 只存在 AgentCore Identity 里，不出现在 `cdk.json`、CloudFormation 模板或 runtime 的环境变量中。
+- 容器服务在每轮用到时才从 Identity 取 key，只保存在服务进程的内存里，最多缓存 5 分钟。
+- CLI 连的是容器内的本地代理 `http://127.0.0.1:8765`，手里只有一个占位 key；代理转发请求时才换成真实 key。
+- 代理只替换凭证请求头，请求体、路径和其他请求头（包括 `anthropic-beta` 这类 beta 头）都原样转发，流式响应也原样回传，所以 CLI 升级不会因为代理而出错。
+
+**做不到的**：模型在容器里运行的命令也能访问这个本地代理。它们拿不到 key，但可以用这个后端调用模型，所以要在后端那边设置限额。如果后端在公网上，最好再通过 VPC（PrivateLink 或对等连接）限制访问来源。
+
 ### 在本机运行 botmux（不用 botmux 主机）
 
 1. 把 `botmux:hostEnabled` 设为 `false` 后部署。
@@ -355,9 +419,10 @@ AgentCore bot 在 `~/.botmux/bots.json` 里的关键字段如下。在 botmux �
 
 | 看什么 | 在哪里 |
 |---|---|
-| 每轮的 trace 和 token；每个会话、整个 agent 的 token 合计 | CloudWatch → GenAI Observability → Bedrock AgentCore → `botmux_claude_code`。一轮对话对应一个 trace，会话 ID 是 `bmx-<botmux 会话 ID>` |
+| 每轮的 trace 和 token；每个会话、整个 agent 的 token 合计 | CloudWatch → GenAI Observability → Bedrock AgentCore → `botmux_claude_code` 或 `botmux_codex`。一轮对话对应一个 trace，会话 ID 是 `bmx-<botmux 会话 ID>` |
+| Agent Registry 里的技能 | 独立的 **AWS Agent Registry** 控制台（控制台搜索框里搜 Agent Registry），区域选部署区域。Bedrock AgentCore 控制台里的 Registry 页面只显示旧的预览版命名空间 |
 | 按用户统计的用量和费用 | GenAI Observability → Coding Agent Insights |
-| 运行时日志 | CloudWatch 日志组 `/aws/bedrock-agentcore/runtimes/botmux_claude_code-*-DEFAULT` |
+| 运行时日志 | CloudWatch 日志组 `/aws/bedrock-agentcore/runtimes/botmux_claude_code-*-DEFAULT` 和 `.../botmux_codex-*-DEFAULT`。Codex 的 stderr 以 `[codex]` 开头 |
 | botmux 主机的安装日志 / botmux 日志 | 主机上的 `/var/log/cloud-init-output.log` / `~/.botmux/logs/` |
 | 镜像构建日志 | CodeBuild 项目 `BotmuxAgentCore-container-builder` |
 | 每个会话的回收状态 | DynamoDB 表（部署输出 `LedgerTable`） |
@@ -391,6 +456,8 @@ E2E_SCENARIO=steer E2E_FULL=1 node test/e2e-agentcore.mjs
 | `repo` | 需要设置 `AGENTCORE_GIT_REPO`：仓库已 clone、技能已安装、GitHub MCP 工具可用 |
 | `git` | `git clone` 成功，`git push` 被拒绝 |
 
+测 Codex 时，把 `AGENTCORE_RUNTIME_ARN` 和 `AGENTCORE_CAPACITY_PROVIDER_ID` 换成部署输出 `CodexRuntimeArn` 和 `CodexCapacityProviderId`。`steer` 场景只适用于 Claude Code。
+
 测试结束时只执行 `/close`，不会删除会话，所以每次运行都会留下一块卷，7 天后自动回收。
 
 ## 常见问题
@@ -406,7 +473,8 @@ E2E_SCENARIO=steer E2E_FULL=1 node test/e2e-agentcore.mjs
 
 ## 已知限制
 
-- 只支持 Claude Code。扩展到其他 CLI 的方法见 [`docs/extending.md`](docs/extending.md)。
+- 支持 Claude Code 和 Codex。接入其他 CLI 的方法见 [`docs/extending.md`](docs/extending.md)。
+- Codex 默认在 us-east-1 调用模型（见前置条件）；不显示上下文占用，Web 终端里不能插话。
 - 冷启动约 55–100 秒；空闲 30 分钟后再发消息，也要等这么久。
 - Web 终端是渲染出来的画面，没有完整的 TUI；卡片上的停止按钮不可用。
 - 零注入、担任编排者、语音总结、发文件、`/adopt` 都不可用，见 [技术设计 §5](docs/technical-design.md#5-和原生-botmux-的功能差异)。

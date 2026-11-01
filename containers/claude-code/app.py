@@ -10,6 +10,7 @@ from bedrock_agentcore.identity.auth import IdentityClient
 from bedrock_agentcore.runtime import BedrockAgentCoreApp, BedrockAgentCoreContext
 
 from botmux_container import Service, TurnRequest
+from botmux_container.model_proxy import ModelBackend, ModelProxy
 from botmux_container.turn_trace import end_turn_span, start_turn_span, untraced
 from claude_driver import ClaudeDriver
 
@@ -17,12 +18,22 @@ logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
 
 WORKSPACE = Path(os.environ.get("BOTMUX_WORKSPACE", "/mnt/workspace"))
 
+# A customer's own model backend instead of Bedrock (unset: Bedrock).
+MODEL_BACKEND = ModelBackend.from_env()
+
+
 @contextlib.asynccontextmanager
 async def lifespan(_app):
     await service.tools.start()
+    proxy = None
+    if MODEL_BACKEND is not None:
+        proxy = ModelProxy(MODEL_BACKEND, lambda: service.api_key(MODEL_BACKEND.credential_provider))
+        await proxy.start()
     try:
         yield
     finally:
+        if proxy is not None:
+            await proxy.stop()
         await service.tools.stop()
 
 

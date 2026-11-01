@@ -14,7 +14,7 @@
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import {
-  ArnFormat, CfnOutput, Duration, RemovalPolicy, Stack, Tags,
+  ArnFormat, CfnOutput, Duration, Fn, RemovalPolicy, Stack, Tags,
   aws_agentregistry as agentregistry,
   aws_bedrockagentcore as agentcore,
   aws_cloudwatch as cloudwatch,
@@ -38,11 +38,43 @@ const { ContainerBuildProject, ContainerImageBuilder, ContainerRepository } = cr
 const REPO_ROOT = fileURLToPath(new URL('../../../', import.meta.url));
 
 export const RUNTIME_NAME = 'botmux_claude_code';
+export const CODEX_RUNTIME_NAME = 'botmux_codex';
+
+const BACKEND_KINDS = { claude: ['anthropic'], codex: ['openai-responses'] };
+
+/**
+ * Runtime env for an optional customer model backend:
+ *   { url, kind, credentialProviderArn, credentialSecretArn, authHeader?, authPrefix? }
+ * Unset (null) keeps Bedrock. The key's value is never part of the stack.
+ */
+function modelBackendEnv(b) {
+  if (!b) return {};
+  return {
+    BOTMUX_MODEL_BACKEND_URL: b.url,
+    BOTMUX_MODEL_BACKEND_KIND: b.kind,
+    BOTMUX_MODEL_BACKEND_CREDENTIAL: b.credentialProviderArn.split('/').pop(),
+    ...(b.authHeader ? { BOTMUX_MODEL_BACKEND_AUTH_HEADER: b.authHeader } : {}),
+    ...(b.authPrefix !== undefined ? { BOTMUX_MODEL_BACKEND_AUTH_PREFIX: b.authPrefix } : {}),
+  };
+}
+
+export function validateModelBackend(agent, b) {
+  if (!b) return;
+  for (const key of ['url', 'kind', 'credentialProviderArn', 'credentialSecretArn']) {
+    if (!b[key]) throw new Error(`botmux:${agent}ModelBackend.${key} is required`);
+  }
+  if (!/^https?:\/\//.test(b.url)) throw new Error(`botmux:${agent}ModelBackend.url must be an http(s) URL`);
+  if (!BACKEND_KINDS[agent].includes(b.kind)) {
+    throw new Error(`botmux:${agent}ModelBackend.kind must be ${BACKEND_KINDS[agent].join(' or ')} for ${agent}`);
+  }
+}
 
 export class BotmuxAgentCoreStack extends Stack {
   constructor(scope, id, props) {
     super(scope, id, props);
     const c = props.config;
+    validateModelBackend('claude', c.claudeModelBackend);
+    validateModelBackend('codex', c.codexModelBackend);
     Tags.of(this).add('project', 'botmux-agentcore');
 
     // ── network ──────────────────────────────────────────────────────────
@@ -66,9 +98,11 @@ export class BotmuxAgentCoreStack extends Stack {
     // image, so deploys do not depend on the deploying machine's Docker or
     // network. The image tag is the context's hash: a code change rolls the
     // runtime. The build Lambda waits at most 14 minutes for CodeBuild.
+    // Each agent's image context leaves out the other agents' directories,
+    // so a change to one agent does not rebuild (and roll) another.
     const imageSource = new s3Assets.Asset(this, 'ClaudeCodeImageSource', {
       path: `${REPO_ROOT}containers`,
-      exclude: ['tests', '**/__pycache__', '**/.pytest_cache'],
+      exclude: ['tests', '**/__pycache__', '**/.pytest_cache', 'codex'],
     });
     const imageRepo = new ContainerRepository(this, 'ClaudeCodeImageRepo', { projectName: 'botmux', name: 'claude-code' });
     const imageBuildProject = ContainerBuildProject.getOrCreate(this);
@@ -96,6 +130,7 @@ export class BotmuxAgentCoreStack extends Stack {
           'kms:EncryptionContext:aws:logs:arn': [
             `arn:aws:logs:${this.region}:${this.account}:log-group:/botmux-agentcore/*`,
             `arn:aws:logs:${this.region}:${this.account}:log-group:/aws/bedrock-agentcore/runtimes/${RUNTIME_NAME}-*`,
+            `arn:aws:logs:${this.region}:${this.account}:log-group:/aws/bedrock-agentcore/runtimes/${CODEX_RUNTIME_NAME}-*`,
           ],
         },
       },
@@ -282,6 +317,26 @@ export class BotmuxAgentCoreStack extends Stack {
     executionRole.addToPolicy(new iam.PolicyStatement({
       sid: 'GitCloneTokenSecret', actions: ['secretsmanager:GetSecretValue'], resources: [c.githubReadOnlySecretArn],
     }));
+    // Optional: a customer's own model backend per agent (url + API key in
+    // AgentCore Identity). Only the container service fetches the key; the
+    // CLI reaches the backend through the in-container proxy.
+    const backends = [c.claudeModelBackend, c.codexEnabled ? c.codexModelBackend : null].filter(Boolean);
+    if (backends.length) {
+      executionRole.addToPolicy(new iam.PolicyStatement({
+        sid: 'ModelBackendKey',
+        actions: ['bedrock-agentcore:GetResourceApiKey'],
+        resources: [
+          `arn:aws:bedrock-agentcore:${this.region}:${this.account}:token-vault/default`,
+          `arn:aws:bedrock-agentcore:${this.region}:${this.account}:workload-identity-directory/default`,
+          `arn:aws:bedrock-agentcore:${this.region}:${this.account}:workload-identity-directory/default/workload-identity/*`,
+          ...backends.map(b => b.credentialProviderArn),
+        ],
+      }));
+      executionRole.addToPolicy(new iam.PolicyStatement({
+        sid: 'ModelBackendKeySecret', actions: ['secretsmanager:GetSecretValue'],
+        resources: backends.map(b => b.credentialSecretArn),
+      }));
+    }
 
     // ── compute ──────────────────────────────────────────────────────────
     const capacityProvider = new agentcore.CfnCapacityProvider(this, 'CapacityProvider', {
@@ -323,6 +378,7 @@ export class BotmuxAgentCoreStack extends Stack {
         BOTMUX_GATEWAY_URL: gateway.attrGatewayUrl,
         BOTMUX_REGISTRY_ID: registry.attrRegistryId,
         BOTMUX_GIT_CLONE_PROVIDER: c.githubReadOnlyProviderArn.split('/').pop(),
+        ...modelBackendEnv(c.claudeModelBackend),
       },
     });
     // The role's policies must exist before AgentCore validates image access.
@@ -330,42 +386,89 @@ export class BotmuxAgentCoreStack extends Stack {
     runtime.node.addDependency(registryTarget);
     if (githubTarget) runtime.node.addDependency(githubTarget);
 
-    // The runtime's own log group holds full prompts, responses and tool
-    // output (unified spans). AgentCore may or may not have created it yet, so
-    // create-if-missing, then pin retention and the KMS key.
-    const runtimeLogGroupName = `/aws/bedrock-agentcore/runtimes/${runtime.attrAgentRuntimeId}-DEFAULT`;
-    const runtimeLogGroupArn = `arn:aws:logs:${this.region}:${this.account}:log-group:${runtimeLogGroupName}`;
-    const logCall = (action, parameters, extra = {}) => ({
-      service: 'CloudWatchLogs', action, parameters,
-      physicalResourceId: cr.PhysicalResourceId.of(`${runtimeLogGroupName}:${action}`),
-      ...extra,
-    });
-    const ensureRuntimeLogGroup = new cr.AwsCustomResource(this, 'RuntimeLogGroup', {
-      onCreate: logCall('createLogGroup', { logGroupName: runtimeLogGroupName }, { ignoreErrorCodesMatching: 'ResourceAlreadyExistsException' }),
-      policy: cr.AwsCustomResourcePolicy.fromStatements([
-        new iam.PolicyStatement({ actions: ['logs:CreateLogGroup'], resources: [runtimeLogGroupArn, `${runtimeLogGroupArn}:*`] }),
-      ]),
-      installLatestAwsSdk: false,
-    });
-    const runtimeLogSettings = new cr.AwsCustomResource(this, 'RuntimeLogGroupSettings', {
-      onCreate: logCall('putRetentionPolicy', { logGroupName: runtimeLogGroupName, retentionInDays: retention }),
-      onUpdate: logCall('putRetentionPolicy', { logGroupName: runtimeLogGroupName, retentionInDays: retention }),
-      policy: cr.AwsCustomResourcePolicy.fromStatements([
-        new iam.PolicyStatement({ actions: ['logs:PutRetentionPolicy'], resources: [runtimeLogGroupArn, `${runtimeLogGroupArn}:*`] }),
-      ]),
-      installLatestAwsSdk: false,
-    });
-    runtimeLogSettings.node.addDependency(ensureRuntimeLogGroup);
-    const runtimeLogKey = new cr.AwsCustomResource(this, 'RuntimeLogGroupKey', {
-      onCreate: logCall('associateKmsKey', { logGroupName: runtimeLogGroupName, kmsKeyId: logKey.keyArn }),
-      policy: cr.AwsCustomResourcePolicy.fromStatements([
-        new iam.PolicyStatement({ actions: ['logs:AssociateKmsKey'], resources: [runtimeLogGroupArn, `${runtimeLogGroupArn}:*`] }),
-        // AssociateKmsKey validates the key with the caller's credentials.
-        new iam.PolicyStatement({ actions: ['kms:DescribeKey'], resources: [logKey.keyArn] }),
-      ]),
-      installLatestAwsSdk: false,
-    });
-    runtimeLogKey.node.addDependency(ensureRuntimeLogGroup);
+    this.pinRuntimeLogGroup('', runtime, logKey, retention);
+
+    // ── codex (optional): its own image, capacity provider and runtime ──
+    // Same container service, provider protocol, Gateway, Registry, Identity
+    // and execution role as Claude Code; only the driver and the model differ.
+    // Codex calls OpenAI models through Bedrock's OpenAI-compatible endpoint
+    // (bedrock-mantle) in codexModelRegion, which may differ from the stack's.
+    let codex = null;
+    if (c.codexEnabled) {
+      const codexSource = new s3Assets.Asset(this, 'CodexImageSource', {
+        path: `${REPO_ROOT}containers`,
+        exclude: ['tests', '**/__pycache__', '**/.pytest_cache', 'claude-code'],
+      });
+      const codexRepo = new ContainerRepository(this, 'CodexImageRepo', { projectName: 'botmux', name: 'codex' });
+      imageBuildProject.grantPushTo(codexRepo.repository);
+      codexSource.grantRead(imageBuildProject.role);
+      const codexImage = new ContainerImageBuilder(this, 'CodexImage', {
+        buildProject: imageBuildProject,
+        sourceAsset: { asset: codexSource },
+        repository: codexRepo,
+        dockerfile: 'codex/Dockerfile',
+      });
+      codexRepo.repository.grantPull(executionRole);
+      codexRepo.encryptionKey.grantDecrypt(executionRole);
+      const codexMetrics = new logs.LogGroup(this, 'CodexMetricsLogs', {
+        logGroupName: '/botmux-agentcore/codex/emf',
+        encryptionKey: logKey, retention, removalPolicy: RemovalPolicy.DESTROY,
+      });
+      codexMetrics.grantWrite(executionRole);
+      executionRole.addToPolicy(new iam.PolicyStatement({
+        // bedrock-mantle checks its own actions, not bedrock:InvokeModel.
+        sid: 'BedrockMantle',
+        actions: ['bedrock-mantle:CreateInference', 'bedrock-mantle:GetProject', 'bedrock-mantle:ListProjects', 'bedrock-mantle:ListTagsForResources'],
+        resources: ['*'],
+      }));
+      const codexCp = new agentcore.CfnCapacityProvider(this, 'CodexCapacityProvider', {
+        name: `${CODEX_RUNTIME_NAME}_cp`,
+        description: 'botmux Codex sessions (one EC2 instance per Lark topic)',
+        permissionsConfiguration: { capacityProviderOperatorRoleArn: operatorRole.roleArn },
+        computeConfiguration: {
+          ec2Configuration: {
+            launchTemplateSource: {
+              launchParameters: {
+                operatingSystem: 'LINUX_ARM64',
+                instanceRequirements: { allowedInstanceTypes: c.codexInstanceTypes },
+                instanceProfileArn: instanceProfile.attrArn,
+                propagatedTags: { project: 'botmux-agentcore' },
+              },
+            },
+            vpcConfiguration: { subnets: privateSubnets, securityGroups: [securityGroup.securityGroupId] },
+            lifecycleConfiguration: { idleInstanceTimeout: c.codexInstanceIdleSeconds, maxLifetime: 1209600 },
+            volumes: [{ ebsConfiguration: { name: 'workspace', sizeGiB: c.codexWorkspaceGiB, volumeType: 'gp3', encrypted: true } }],
+          },
+        },
+      });
+      codexCp.node.addDependency(operatorRole);
+      const codexRuntime = new agentcore.CfnRuntime(this, 'CodexRuntime', {
+        agentRuntimeName: CODEX_RUNTIME_NAME,
+        description: 'botmux remote runner: Codex CLI (codex exec --json)',
+        roleArn: executionRole.roleArn,
+        agentRuntimeArtifact: { containerConfiguration: { containerUri: codexImage.containerUri } },
+        capacityProviderConfiguration: { capacityProviderArn: codexCp.attrArn },
+        lifecycleConfiguration: { idleRuntimeSessionTimeout: c.sessionIdleSeconds, maxLifetime: 1209600 },
+        filesystemConfigurations: [{ capacityProviderVolume: { volumeName: 'workspace', mountPath: '/mnt/workspace' } }],
+        environmentVariables: {
+          UNIFIED_TRACES_DESTINATION_ENABLED: 'true',
+          BOTMUX_CODEX_MODEL: c.codexModel,
+          BOTMUX_CODEX_MODEL_REGION: c.codexModelRegion,
+          BOTMUX_METRICS_LOG_GROUP: codexMetrics.logGroupName,
+          BOTMUX_GATEWAY_URL: gateway.attrGatewayUrl,
+          BOTMUX_REGISTRY_ID: registry.attrRegistryId,
+          BOTMUX_GIT_CLONE_PROVIDER: c.githubReadOnlyProviderArn.split('/').pop(),
+          ...modelBackendEnv(c.codexModelBackend),
+        },
+      });
+      codexRuntime.node.addDependency(executionRole);
+      codexRuntime.node.addDependency(registryTarget);
+      if (githubTarget) codexRuntime.node.addDependency(githubTarget);
+      this.pinRuntimeLogGroup('Codex', codexRuntime, logKey, retention);
+      codex = { runtime: codexRuntime, capacityProvider: codexCp };
+    }
+    const capacityProviders = [capacityProvider, ...(codex ? [codex.capacityProvider] : [])];
+    const runtimes = [runtime, ...(codex ? [codex.runtime] : [])];
 
     // ── lifecycle: ledger + reaper ───────────────────────────────────────
     const ledger = new dynamodb.Table(this, 'Ledger', {
@@ -386,15 +489,16 @@ export class BotmuxAgentCoreStack extends Stack {
       logGroup: new logs.LogGroup(this, 'ReaperLogs', { retention, removalPolicy: RemovalPolicy.DESTROY }),
       environment: {
         LEDGER_TABLE: ledger.tableName,
-        CAPACITY_PROVIDER_IDS: capacityProvider.attrCapacityProviderId,
+        CAPACITY_PROVIDER_IDS: Fn.join(',', capacityProviders.map(cp => cp.attrCapacityProviderId)),
         RETENTION_DAYS: String(c.retentionDays),
         STALE_DAYS: String(c.staleDays),
       },
       description: 'Reclaims AgentCore sessions closed beyond retention; reports orphans',
     });
     ledger.grantReadWriteData(reaper);
+    const capacityProviderResources = capacityProviders.flatMap(cp => [cp.attrArn, `${cp.attrArn}/*`]);
     reaper.addToRolePolicy(new iam.PolicyStatement({
-      actions: ['bedrock-agentcore:DeleteCapacityProviderSession'], resources: [capacityProviderArn, `${capacityProviderArn}/*`],
+      actions: ['bedrock-agentcore:DeleteCapacityProviderSession'], resources: capacityProviderResources,
     }));
     reaper.addToRolePolicy(new iam.PolicyStatement({
       actions: ['ec2:DescribeInstances', 'ec2:DescribeVolumes'], resources: ['*'],
@@ -424,10 +528,10 @@ export class BotmuxAgentCoreStack extends Stack {
           // ...ForUser: the provider passes runtimeUserId so the runtime mints a
           // workload access token (needed for the Identity clone token).
           actions: ['bedrock-agentcore:InvokeAgentRuntime', 'bedrock-agentcore:InvokeAgentRuntimeForUser', 'bedrock-agentcore:StopRuntimeSession'],
-          resources: [runtimeArn, `${runtimeArn}/runtime-endpoint/*`],
+          resources: runtimes.flatMap(r => [r.attrAgentRuntimeArn, `${r.attrAgentRuntimeArn}/runtime-endpoint/*`]),
         }),
         new iam.PolicyStatement({
-          actions: ['bedrock-agentcore:DeleteCapacityProviderSession'], resources: [capacityProviderArn, `${capacityProviderArn}/*`],
+          actions: ['bedrock-agentcore:DeleteCapacityProviderSession'], resources: capacityProviderResources,
         }),
         new iam.PolicyStatement({
           actions: ['dynamodb:GetItem', 'dynamodb:UpdateItem'], resources: [ledger.tableArn],
@@ -447,8 +551,55 @@ export class BotmuxAgentCoreStack extends Stack {
     new CfnOutput(this, 'ProviderRoleArn', { value: providerRole.roleArn });
     new CfnOutput(this, 'GatewayUrl', { value: gateway.attrGatewayUrl });
     new CfnOutput(this, 'RegistryId', { value: registry.attrRegistryId });
+    if (codex) {
+      new CfnOutput(this, 'CodexRuntimeArn', { value: codex.runtime.attrAgentRuntimeArn });
+      new CfnOutput(this, 'CodexCapacityProviderId', { value: codex.capacityProvider.attrCapacityProviderId });
+    }
 
     if (c.hostEnabled) this.botmuxHost({ vpc, c, providerPolicy, runtimeArn, capacityProvider, ledger });
+  }
+
+  /**
+   * The runtime's own log group holds full prompts, responses and tool output
+   * (unified spans). AgentCore may or may not have created it yet, so
+   * create-if-missing, then pin retention and the KMS key. `prefix` keeps the
+   * construct ids (and so the logical ids) of the original Claude Code runtime
+   * unchanged ('' for it).
+   */
+  pinRuntimeLogGroup(prefix, runtime, logKey, retention) {
+    const runtimeLogGroupName = `/aws/bedrock-agentcore/runtimes/${runtime.attrAgentRuntimeId}-DEFAULT`;
+    const runtimeLogGroupArn = `arn:aws:logs:${this.region}:${this.account}:log-group:${runtimeLogGroupName}`;
+    const logCall = (action, parameters, extra = {}) => ({
+      service: 'CloudWatchLogs', action, parameters,
+      physicalResourceId: cr.PhysicalResourceId.of(`${runtimeLogGroupName}:${action}`),
+      ...extra,
+    });
+    const ensureRuntimeLogGroup = new cr.AwsCustomResource(this, `${prefix}RuntimeLogGroup`, {
+      onCreate: logCall('createLogGroup', { logGroupName: runtimeLogGroupName }, { ignoreErrorCodesMatching: 'ResourceAlreadyExistsException' }),
+      policy: cr.AwsCustomResourcePolicy.fromStatements([
+        new iam.PolicyStatement({ actions: ['logs:CreateLogGroup'], resources: [runtimeLogGroupArn, `${runtimeLogGroupArn}:*`] }),
+      ]),
+      installLatestAwsSdk: false,
+    });
+    const runtimeLogSettings = new cr.AwsCustomResource(this, `${prefix}RuntimeLogGroupSettings`, {
+      onCreate: logCall('putRetentionPolicy', { logGroupName: runtimeLogGroupName, retentionInDays: retention }),
+      onUpdate: logCall('putRetentionPolicy', { logGroupName: runtimeLogGroupName, retentionInDays: retention }),
+      policy: cr.AwsCustomResourcePolicy.fromStatements([
+        new iam.PolicyStatement({ actions: ['logs:PutRetentionPolicy'], resources: [runtimeLogGroupArn, `${runtimeLogGroupArn}:*`] }),
+      ]),
+      installLatestAwsSdk: false,
+    });
+    runtimeLogSettings.node.addDependency(ensureRuntimeLogGroup);
+    const runtimeLogKey = new cr.AwsCustomResource(this, `${prefix}RuntimeLogGroupKey`, {
+      onCreate: logCall('associateKmsKey', { logGroupName: runtimeLogGroupName, kmsKeyId: logKey.keyArn }),
+      policy: cr.AwsCustomResourcePolicy.fromStatements([
+        new iam.PolicyStatement({ actions: ['logs:AssociateKmsKey'], resources: [runtimeLogGroupArn, `${runtimeLogGroupArn}:*`] }),
+        // AssociateKmsKey validates the key with the caller's credentials.
+        new iam.PolicyStatement({ actions: ['kms:DescribeKey'], resources: [logKey.keyArn] }),
+      ]),
+      installLatestAwsSdk: false,
+    });
+    runtimeLogKey.node.addDependency(ensureRuntimeLogGroup);
   }
 
   /**

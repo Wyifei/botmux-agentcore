@@ -101,3 +101,26 @@ def sync_skills(config_dir: Path, workspace_meta: Path, registry_id: str,
     workspace_meta.mkdir(parents=True, exist_ok=True)
     state_file.write_text(json.dumps(current, indent=2), encoding="utf-8")
     return summary
+
+
+async def sync_registry_skills(config_dir: Path, workspace: Path, emit: Callable[[dict[str, Any]], None]) -> None:
+    """Install approved Registry skills under `config_dir/skills` before a turn
+    and report changes as a progress line. Used by every driver."""
+    import asyncio
+    import os
+    import sys
+
+    import boto3
+
+    registry_id = os.environ.get("BOTMUX_REGISTRY_ID", "")
+    if not registry_id:
+        return
+    summary = await asyncio.to_thread(
+        sync_skills, config_dir, workspace / ".botmux", registry_id,
+        lambda: boto3.client("agent-registry", region_name=os.environ.get("AWS_REGION")),
+    )
+    if summary.get("error"):
+        print(f"registry skill sync failed: {summary['error']}", file=sys.stderr, flush=True)
+    changes = [f"+{n}" for n in summary["installed"]] + [f"-{n}" for n in summary["removed"]]
+    if changes:
+        emit({"type": "progress", "text": f"📚 Registry skills: {' '.join(changes)}"})

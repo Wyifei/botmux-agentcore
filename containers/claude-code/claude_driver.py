@@ -14,7 +14,6 @@ import os
 import sys
 from pathlib import Path
 
-import boto3
 from typing import Any, Callable, Optional
 
 from claude_agent_sdk import (
@@ -30,7 +29,8 @@ from claude_agent_sdk import (
 )
 
 from botmux_container import Emit, TurnRequest
-from botmux_container.skills import sync_skills
+from botmux_container.model_proxy import PLACEHOLDER_KEY, ModelBackend
+from botmux_container.skills import sync_registry_skills
 
 MAX_TOOL_TEXT = 4000
 # After a result, how long to wait for the CLI's next frame (more output, or
@@ -101,6 +101,11 @@ class ClaudeDriver:
         self._client_factory = client_factory
         self._turns: dict[str, _Turn] = {}
         self.default_model = os.environ.get("BOTMUX_CLAUDE_MODEL", "global.anthropic.claude-sonnet-5-5")
+        # Unset: Bedrock with the runtime's role. Set: the customer's
+        # Anthropic-compatible backend through the local key-injecting proxy.
+        self.model_backend = ModelBackend.from_env()
+        if self.model_backend is not None and self.model_backend.kind != "anthropic":
+            raise ValueError(f"Claude Code needs an Anthropic-compatible backend, not {self.model_backend.kind}")
 
     def cli_version(self) -> str:
         return os.environ.get("BOTMUX_CLAUDE_CLI_VERSION", "bundled")
@@ -121,6 +126,12 @@ class ClaudeDriver:
         # session_state_changed frames ("running" / "idle") tell whether the
         # CLI still owes a response after a result (type-ahead, see _converse).
         env["CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS"] = "1"
+        if self.model_backend is not None:
+            # The real key never reaches the CLI (or anything it runs): the
+            # proxy on 127.0.0.1 replaces this placeholder.
+            env["CLAUDE_CODE_USE_BEDROCK"] = "0"
+            env["ANTHROPIC_BASE_URL"] = self.model_backend.local_url
+            env["ANTHROPIC_API_KEY"] = PLACEHOLDER_KEY
         # opentelemetry-instrument puts ADOT's sitecustomize on PYTHONPATH for
         # the service; without this every Python program Claude runs (the shim,
         # the user's code, tests) would be auto-instrumented too.
@@ -171,18 +182,8 @@ class ClaudeDriver:
 
     async def _sync_skills(self, emit: Emit) -> None:
         config_dir = os.environ.get("CLAUDE_CONFIG_DIR")
-        registry_id = os.environ.get("BOTMUX_REGISTRY_ID", "")
-        if not config_dir or not registry_id:
-            return
-        summary = await asyncio.to_thread(
-            sync_skills, Path(config_dir), self.workspace / ".botmux", registry_id,
-            lambda: boto3.client("agent-registry", region_name=os.environ.get("AWS_REGION")),
-        )
-        if summary.get("error"):
-            print(f"registry skill sync failed: {summary['error']}", file=sys.stderr, flush=True)
-        changes = [f"+{n}" for n in summary["installed"]] + [f"-{n}" for n in summary["removed"]]
-        if changes:
-            emit({"type": "progress", "text": f"📚 Registry skills: {' '.join(changes)}"})
+        if config_dir:
+            await sync_registry_skills(Path(config_dir), self.workspace, emit)
 
     # ── control of the running turn (Web terminal: type-ahead and stop) ──
     async def inject(self, turn_id: str, text: str) -> bool:

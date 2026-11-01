@@ -150,3 +150,25 @@ def test_no_input_accepted_after_the_turn(tmp_path):
         return await driver.inject("turn-1", "late"), await driver.interrupt("turn-1")
 
     assert asyncio.run(main()) == (False, False)
+
+
+def test_customer_backend_points_the_cli_at_the_proxy(tmp_path, monkeypatch):
+    import pytest
+    from botmux_container.model_proxy import PLACEHOLDER_KEY
+
+    monkeypatch.setenv("BOTMUX_MODEL_BACKEND_URL", "https://llm.example.com")
+    monkeypatch.setenv("BOTMUX_MODEL_BACKEND_KIND", "anthropic")
+    monkeypatch.setenv("BOTMUX_MODEL_BACKEND_CREDENTIAL", "customer-llm-key")
+    env = claude_driver.ClaudeDriver(tmp_path)._options(TurnRequest(turn_id="t", prompt="p")).env
+    assert env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8765"
+    assert env["ANTHROPIC_API_KEY"] == PLACEHOLDER_KEY and env["CLAUDE_CODE_USE_BEDROCK"] == "0"
+
+    monkeypatch.setenv("BOTMUX_MODEL_BACKEND_KIND", "openai-responses")
+    with pytest.raises(ValueError):
+        claude_driver.ClaudeDriver(tmp_path)
+
+
+def test_without_a_backend_the_cli_uses_bedrock(tmp_path, monkeypatch):
+    monkeypatch.delenv("BOTMUX_MODEL_BACKEND_URL", raising=False)
+    env = claude_driver.ClaudeDriver(tmp_path)._options(TurnRequest(turn_id="t", prompt="p")).env
+    assert "ANTHROPIC_BASE_URL" not in env and "ANTHROPIC_API_KEY" not in env

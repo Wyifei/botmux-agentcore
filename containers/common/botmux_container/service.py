@@ -138,6 +138,13 @@ class Service:
             return _error("internal_error", f"{type(e).__name__}: {e}"[:2000])
         return {"ok": True, "bootId": self.boot_id, **result}
 
+    async def api_key(self, provider_name: str) -> str:
+        """An API key from AgentCore Identity, with the latest invocation's
+        workload access token (the model proxy's backend key)."""
+        if self._fetch_token is None:
+            raise RuntimeError("no workload access token yet")
+        return await self._fetch_token(provider_name)
+
     async def _git_credential(self, body: dict[str, Any]) -> dict[str, Any]:
         """Read-only GitHub token for the git credential helper (bin/git-credential-botmux)."""
         if body.get("protocol") != "https" or body.get("host") != "github.com":

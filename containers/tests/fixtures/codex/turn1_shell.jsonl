@@ -1,0 +1,7 @@
+{"type":"thread.started","thread_id":"01a19626-9664-7642-8097-fdbca22301aa"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"I’ll create `e2e.txt` with the word `flamingo`."}}
+{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"/bin/zsh -lc \"printf 'flamingo\\\\n' > e2e.txt\"","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"/bin/zsh -lc \"printf 'flamingo\\\\n' > e2e.txt\"","aggregated_output":"","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"Created `e2e.txt` containing `flamingo`."}}
+{"type":"turn.completed","usage":{"input_tokens":22862,"cached_input_tokens":11330,"cache_write_input_tokens":11448,"output_tokens":91,"reasoning_output_tokens":0}}

@@ -65,3 +65,26 @@ def test_registry_errors_never_raise(tmp_path):
 
     out = sync_skills(tmp_path / "c", tmp_path / "m", "reg", Broken)
     assert "AccessDenied" in out["error"] and out["installed"] == []
+
+
+def test_sync_registry_skills_reports_changes_and_skips_without_registry(tmp_path, monkeypatch):
+    import asyncio
+
+    from botmux_container import skills
+
+    events = []
+    monkeypatch.delenv("BOTMUX_REGISTRY_ID", raising=False)
+    asyncio.run(skills.sync_registry_skills(tmp_path / "cfg", tmp_path, events.append))
+    assert events == []
+
+    seen = {}
+
+    def fake_sync(config_dir, meta, registry_id, _factory):
+        seen.update(config_dir=config_dir, meta=meta, registry_id=registry_id)
+        return {"installed": ["a"], "removed": ["b"], "skipped": []}
+
+    monkeypatch.setenv("BOTMUX_REGISTRY_ID", "reg-1")
+    monkeypatch.setattr(skills, "sync_skills", fake_sync)
+    asyncio.run(skills.sync_registry_skills(tmp_path / "cfg", tmp_path, events.append))
+    assert seen == {"config_dir": tmp_path / "cfg", "meta": tmp_path / ".botmux", "registry_id": "reg-1"}
+    assert events == [{"type": "progress", "text": "📚 Registry skills: +a -b"}]
