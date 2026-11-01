@@ -3,10 +3,10 @@
 # after `botmux setup`; safe to run again (for example after a deploy that
 # replaced the runtime: the values are read from the stack every time).
 #
-#   configure-bot.sh [--agent claude|codex] [--app-id cli_xxx] [--git-repo owner/repo]
+#   configure-bot.sh --agent claude|codex [--app-id cli_xxx] [--git-repo owner/repo]
 #                    [--git-branch main] [--no-restart]
 #
-# --agent picks the AgentCore runtime (default claude). Without --app-id it
+# --agent (required) picks the AgentCore runtime. Without --app-id it
 # picks the bot whose cliId is remote-runner, or the only bot in bots.json.
 # Fields the script does not own (larkAppSecret, allowedUsers, extra env such
 # as AGENTCORE_GIT_REPO) are kept.
@@ -31,7 +31,7 @@ CAPABILITIES='["start","resume","turn","cancel","detach","reattach","status",
 
 die() { echo "configure-bot: $*" >&2; exit 1; }
 
-AGENT=claude APP_ID="" GIT_REPO="" GIT_BRANCH="" RESTART=1
+AGENT="" APP_ID="" GIT_REPO="" GIT_BRANCH="" RESTART=1
 while [ $# -gt 0 ]; do
   case "$1" in
     --agent) AGENT="${2:?}"; shift 2 ;;
@@ -44,6 +44,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+[ -n "$AGENT" ] || die "--agent is required: --agent claude (Claude Code) or --agent codex (Codex)"
 [ "$(id -un)" = ec2-user ] || die "run as ec2-user: sudo su - ec2-user"
 [ -f "$OPT/env" ] || die "$OPT/env is missing; was this host created by the BotmuxAgentCore stack?"
 # shellcheck source=/dev/null

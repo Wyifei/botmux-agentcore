@@ -28,7 +28,7 @@ cat > "$HOME/.botmux/bots.json" <<'J'
 [{"larkAppId":"cli_a","larkAppSecret":"s1","cliId":"remote-runner","allowedUsers":["x"]},
  {"larkAppId":"cli_b","larkAppSecret":"s2","cliId":"claude-code"}]
 J
-bash "$HERE/configure-bot.sh" --git-repo owner/repo > "$T/out" 2>&1 || { cat "$T/out"; fail "configure failed"; }
+bash "$HERE/configure-bot.sh" --agent claude --git-repo owner/repo > "$T/out" 2>&1 || { cat "$T/out"; fail "configure failed"; }
 a=$(jq -c '.[0]' "$HOME/.botmux/bots.json")
 jq -e '.larkAppSecret == "s1" and .backendType == "remote-runner" and (.cliPathOverride | endswith("/bin/claude-remote"))
   and .displayName == "Claude Code (AgentCore)"
@@ -45,7 +45,7 @@ ls "$HOME/.botmux/" | grep -q 'bots.json.bak-' || fail "no backup"
 
 # 2. running again keeps env added by hand and refreshes the stack values
 jq '.[0].env.EXTRA = "keep" | .[0].env.AGENTCORE_RUNTIME_ARN = "stale"' "$HOME/.botmux/bots.json" > "$T/j" && cp "$T/j" "$HOME/.botmux/bots.json"
-bash "$HERE/configure-bot.sh" --no-restart > /dev/null
+bash "$HERE/configure-bot.sh" --agent claude --no-restart > /dev/null
 jq -e '.[0].env.EXTRA == "keep" and .[0].env.AGENTCORE_RUNTIME_ARN == "arn:runtime/x" and .[0].env.AGENTCORE_GIT_REPO == "owner/repo"' \
   "$HOME/.botmux/bots.json" >/dev/null || fail "rerun lost or did not refresh env"
 
@@ -53,13 +53,13 @@ jq -e '.[0].env.EXTRA == "keep" and .[0].env.AGENTCORE_RUNTIME_ARN == "arn:runti
 setup
 echo '[{"larkAppId":"cli_a","cliId":"claude-code"},{"larkAppId":"cli_b","cliId":"codex"}]' > "$HOME/.botmux/bots.json"
 before=$(cat "$HOME/.botmux/bots.json")
-if bash "$HERE/configure-bot.sh" > "$T/out" 2>&1; then fail "should refuse an ambiguous choice"; fi
+if bash "$HERE/configure-bot.sh" --agent claude > "$T/out" 2>&1; then fail "should refuse an ambiguous choice"; fi
 grep -q -- '--app-id' "$T/out" || fail "no hint to use --app-id"
 [ "$before" = "$(cat "$HOME/.botmux/bots.json")" ] || fail "bots.json changed on refusal"
 
 # 4. a single bot (whatever CLI setup chose) is picked
 echo '[{"larkAppId":"cli_only","cliId":"claude-code"}]' > "$HOME/.botmux/bots.json"
-bash "$HERE/configure-bot.sh" --no-restart > /dev/null
+bash "$HERE/configure-bot.sh" --agent claude --no-restart > /dev/null
 jq -e '.[0].cliId == "remote-runner" and .[0].env.AGENTCORE_LEDGER_TABLE == "ledger-1"' "$HOME/.botmux/bots.json" >/dev/null || fail "single bot not configured"
 
 # 5. --agent codex points the bot at the Codex runtime through codex-remote
@@ -69,5 +69,10 @@ jq -e '.[0].displayName == "Codex (AgentCore)" and (.[0].cliPathOverride | endsw
   and .[0].env.AGENTCORE_RUNTIME_ARN == "arn:runtime/codex" and .[0].env.AGENTCORE_CAPACITY_PROVIDER_ID == "cp-codex"' \
   "$HOME/.botmux/bots.json" >/dev/null || fail "codex agent not configured"
 if bash "$HERE/configure-bot.sh" --agent nope --no-restart > /dev/null 2>&1; then fail "unknown agent accepted"; fi
+# 6. --agent is required: no silent default
+before=$(cat "$HOME/.botmux/bots.json")
+if bash "$HERE/configure-bot.sh" --no-restart > "$T/out" 2>&1; then fail "ran without --agent"; fi
+grep -q -- '--agent is required' "$T/out" || fail "no hint that --agent is required"
+[ "$before" = "$(cat "$HOME/.botmux/bots.json")" ] || fail "bots.json changed without --agent"
 
 echo "configure-bot.sh: all tests passed"

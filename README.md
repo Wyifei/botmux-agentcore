@@ -230,7 +230,7 @@ sudo su - ec2-user
 # 检查首次启动的安装日志，末尾不应该有报错
 sudo tail -n 30 /var/log/cloud-init-output.log
 botmux --version
-ls /opt/botmux-agentcore/bin           # bootstrap.sh  configure-bot.sh  update.sh
+ls /opt/botmux-agentcore/bin           # bootstrap.sh  claude-remote  codex-remote  configure-bot.sh  update.sh
 ```
 
 主机首次启动时，已经自动装好了这些：
@@ -252,21 +252,33 @@ botmux setup
 **第 2 步：把这个 bot 接到 AgentCore。**
 
 ```bash
-configure-bot.sh                              # 接 Claude Code
-configure-bot.sh --agent codex                # 接 Codex
-configure-bot.sh --git-repo owner/repo        # 同时设置新话题自动 clone 的仓库
+configure-bot.sh --agent claude                         # 这个 bot 接 Claude Code
+configure-bot.sh --agent codex                          # 或者：这个 bot 接 Codex
+configure-bot.sh --agent claude --git-repo owner/repo   # 同时设置新话题自动 clone 的仓库
 ```
 
 `botmux setup` 只生成飞书应用的基本配置，它不知道 provider 在哪，也不知道要连哪个 AgentCore runtime。这一步由脚本 `configure-bot.sh` 完成：
 - **选 bot**：自动选中 `cliId` 为 `remote-runner` 的 bot，或者 `bots.json` 里唯一的 bot。有多个候选时，脚本会列出来，请用 `--app-id cli_xxx` 指定。
 - **读部署信息**：从这次部署的 CloudFormation 栈读出 runtime ARN、capacity provider ID 和回收记录表，不需要手工填写。
-- **选 CLI**：`--agent claude`（默认）或 `--agent codex`，决定连哪个 runtime。`bots.json` 和 botmux 日志里显示的启动命令分别是 `claude-remote` 和 `codex-remote`。
+- **选 CLI**（必填，没有默认值）：`--agent claude` 或 `--agent codex`，决定连哪个 runtime。`bots.json` 和 botmux 日志里显示的启动命令分别是 `claude-remote` 和 `codex-remote`。
 - **改配置**：先备份 `bots.json`，再写入 `backendType`、`cliPathOverride`、`remoteRunner`、`env`。飞书凭证、`allowedUsers`、你自己加的 env 变量都会保留。
 - **重启**：最后启动或重启 botmux。
 
 脚本可以重复运行，比如以后某次部署替换了 runtime，再运行一次就会更新成新的值。
+- `--app-id cli_xxx`：指定要配置的 bot；
 - `--git-repo owner/repo` / `--git-branch`：新话题自动 clone 的仓库和分支；
 - `--no-restart`：只改配置，不重启 botmux。
+
+**两种 CLI 都要用时，建两个飞书 bot**，各接一种。第一个 bot 按上面的步骤配好之后，再加第二个：
+
+```bash
+# 新建第二个飞书应用（owner 用完整邮箱、手机号或 on_xxx）
+botmux setup add --create-app --allowed-users <owner> --app-name botmux-codex
+botmux setup list                                        # 查新 bot 的 larkAppId
+configure-bot.sh --agent codex --app-id <新 bot 的 larkAppId>
+```
+
+配第二个 bot 时**一定要加 `--app-id`**。否则脚本会自动选中第一个已经配好的 remote-runner bot，把它改成接 Codex。
 
 **第 3 步：设为开机自启。**
 
@@ -464,8 +476,8 @@ E2E_SCENARIO=steer E2E_FULL=1 node test/e2e-agentcore.mjs
 
 | 现象 | 原因和处理 |
 |---|---|
-| 飞书里报"无法启动 Remote Runner：找不到可执行文件「botmux-remote-runner」" | 这个 bot 只有 `"cliId": "remote-runner"`，缺少 `cliPathOverride` 等配置。运行 `configure-bot.sh`（部署第 4 步的第 2 步） |
-| 飞书里报"找不到可执行文件「/opt/botmux-agentcore/provider/bin/botmux-agentcore-runner.mjs」"，日志里是 `EACCES` | provider 入口文件没有执行权限（从 S3 同步下来的文件不带执行权限）。运行 `configure-bot.sh` 或 `update.sh` 会自动补上；手工修复用 `chmod +x` 这个文件 |
+| 飞书里报"无法启动 Remote Runner：找不到可执行文件「botmux-remote-runner」" | 这个 bot 只有 `"cliId": "remote-runner"`，缺少 `cliPathOverride` 等配置。运行 `configure-bot.sh --agent claude`（或 `codex`），见部署第 4 步的第 2 步 |
+| 飞书里报"找不到可执行文件「/opt/botmux-agentcore/provider/bin/botmux-agentcore-runner.mjs」"，日志里是 `EACCES` | provider 入口文件没有执行权限（从 S3 同步下来的文件不带执行权限）。运行 `update.sh` 或 `configure-bot.sh --agent ...` 会自动补上；手工修复用 `chmod +x` 这个文件 |
 | 第一次失败的会话一直处于 active | 那个会话的 provider 从没启动成功，botmux 关不掉它。修好之后在那个话题里发 `/close` |
 | 第一条消息很久没有输出 | 正常情况是冷启动 55–100 秒。超过 5 分钟（`handshakeTimeoutMs`）会报超时，到 `~/.botmux/logs/` 下的 daemon 日志里找 `[agentcore-runner]` 开头的行（provider 的诊断输出） |
 | 报 `AccessDenied` 或凭证相关的错误 | 在 botmux 主机上，provider 用的是实例角色，不要在 bot 的 `env` 里设置 `AWS_PROFILE` 或密钥。在本机运行时，检查本机的 AWS 凭证是否过期 |

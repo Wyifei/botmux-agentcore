@@ -387,7 +387,7 @@ CLI ──(占位 key)──▶ 127.0.0.1:8765 代理 ──(真实 key)──�
   4. `loginctl enable-linger ec2-user`，让 botmux 的用户级服务在没有登录会话时也能运行；
   5. 把 `/opt/botmux-agentcore/bin` 加进 `ec2-user` 的 PATH。
 - **`host/update.sh`**（ec2-user）：从中转桶同步 `host/` 和 `provider/`，补上执行权限（S3 不保存文件权限，而 botmux 直接执行 provider 入口），然后 `npm ci --omit=dev`。
-- **`host/configure-bot.sh`**（ec2-user，在 `botmux setup` 之后）：从 CloudFormation 读本栈的 `RuntimeArn`、`CapacityProviderId`、`LedgerTable`（主机角色只对本栈有 `cloudformation:DescribeStacks`），选出要接的 bot（`cliId` 为 `remote-runner` 的，或唯一的那个，或 `--app-id`），备份后用 `jq` 写入 `backendType`、`cliPathOverride`、`remoteRunner`、`env`，保留其他字段和手工加的 env，最后启动或重启 botmux。每次运行都重新读部署输出，所以 runtime 被替换后再运行一次就会更新。测试在 `host/test/test-configure-bot.sh`（用桩替换 aws、botmux、id）。
+- **`host/configure-bot.sh --agent claude|codex`**（ec2-user，在 `botmux setup` 之后；`--agent` 必填，决定读哪个 runtime 的部署输出、写哪个启动命令 `claude-remote` / `codex-remote`）：从 CloudFormation 读本栈的 runtime ARN、capacity provider ID 和 `LedgerTable`（主机角色只对本栈有 `cloudformation:DescribeStacks`），选出要接的 bot（`cliId` 为 `remote-runner` 的，或唯一的那个，或 `--app-id`），备份后用 `jq` 写入 `backendType`、`cliPathOverride`、`remoteRunner`、`env`，保留其他字段和手工加的 env，最后启动或重启 botmux。每次运行都重新读部署输出，所以 runtime 被替换后再运行一次就会更新。测试在 `host/test/test-configure-bot.sh`（用桩替换 aws、botmux、id）。
 - **发布**：两个 `BucketDeployment` 在每次部署时，把执行部署的那份本地代码里的 `provider/`（不含 `node_modules` 和测试）和 `host/`（不含测试）同步到中转桶。实例在两者都完成后才创建，所以首次启动时文件一定已经在桶里。主机不会自动更新，部署后在主机上运行 `update.sh`。
 - **中转桶的 `uploads/`**：给用户上传文件用（自己构建的 botmux、配置文件），7 天后自动删除。SSM 会话不支持 scp，所以文件走这个桶中转。
 - **不被误替换**：botmux 的状态（`~/.botmux` 下的 `bots.json`、会话数据库、日志）在根卷上，实例被替换就全丢了。所以 AMI 固定在 `cdk.context.json` 里（`cachedInContext`），不会因为 Amazon Linux 发了新版本而替换实例；实例开启了终止保护；user data 的变化不会触发替换。
