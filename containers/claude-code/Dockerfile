@@ -36,11 +36,15 @@ ENV CLAUDE_CODE_USE_BEDROCK=1 \
     PYTHONUNBUFFERED=1 \
     IS_SANDBOX=1 \
     BOTMUX_AGENT_KIND=claude-code \
-    DOCKER_CONTAINER=1
+    DOCKER_CONTAINER=1 \
+    OTEL_PYTHON_STARLETTE_EXCLUDED_URLS=invocations,ping \
+    OTEL_BAGGAGE_SPAN_ATTRIBUTE_KEYS=user.id,botmux.turn_id
 # DOCKER_CONTAINER makes BedrockAgentCoreApp bind 0.0.0.0 even where /.dockerenv is absent.
 # IS_SANDBOX lets Claude Code use bypassPermissions as root: on AgentCore
 # Instances that root has no Linux capabilities, and the session's EC2
 # instance is the isolation boundary (docs/spike-results.md, S6).
+# No HTTP server spans: the provider polls /invocations every second, so each
+# turn is traced from its own root span instead (botmux_container/turn_trace.py).
 
 EXPOSE 8080
 ENTRYPOINT ["/app/entrypoint.sh"]

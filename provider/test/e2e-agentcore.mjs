@@ -82,6 +82,19 @@ if (process.env.E2E_SCENARIO === 'repo') {
   await turn('turn-1', 'Answer briefly. 1) Run `git clone https://github.com/Wyifei/2048-JAVA.git /mnt/workspace/extra/2048` '
     + 'and report whether it succeeded and the top-level files. 2) In that clone, create a branch e2e-push-probe and run '
     + '`git push origin e2e-push-probe`; report the exact error line (it is expected to fail). Do not print any token.');
+} else if (process.env.E2E_SCENARIO === 'steer') {
+  // Type-ahead through the terminal while the turn runs, as botmux's Web terminal would.
+  const generation = ready.state.generation;
+  const toolStarted = waitFor(e => e.type === 'progress' && e.content.startsWith('⏺ Bash'), 300_000);
+  const running = turn('turn-1', 'Run exactly this one Bash command in the foreground (not in the background): '
+    + '`python3 -c "import time; [print(i, flush=True) or time.sleep(5) for i in range(5)]"` '
+    + 'then reply with the single word DONE.');
+  await toolStarted;
+  send('terminal_input', { generation, data: 'Also, after that, add the word ZEBRA to your reply.\r' });
+  const final = await running;
+  const screens = seen.filter(e => e.type === 'terminal_screen');
+  console.log(`  screens: ${screens.length}, last:\n${screens.at(-1)?.snapshot.replace(/\x1b\[[0-9;]*m/g, '').split('\n').filter(Boolean).slice(-8).join('\n')}`);
+  if (!/ZEBRA/i.test(final.content)) throw new Error('the typed-ahead instruction did not reach the turn');
 } else if (process.env.E2E_SCENARIO === 'tools') {
   await turn('turn-1', 'Run `botmux send "e2e progress from the shim"` and then `botmux history --limit 3`, and report any warnings they print. '
     + 'Then call the registry search tool with the query "skill" and say how many records it found. List the exact names of your MCP tools that contain "registry" or "github".');
@@ -90,6 +103,8 @@ if (process.env.E2E_SCENARIO === 'repo') {
   const second = await turn('turn-2', 'Which word did you write into the file? Answer in one word.');
   if (!/flamingo/i.test(second.content)) throw new Error('second turn did not remember the first turn');
   console.log(`  usage: ${JSON.stringify(second.usage?.snapshot.tokens)}`);
+  console.log(`  context: ${JSON.stringify(second.usage?.snapshot.context)}`);
+  if (!second.usage?.snapshot.context?.usedTokens) throw new Error('no context usage reported');
 }
 await request('cancel', {}, e => e.type === 'status' && e.status === 'closed', 60_000);
 console.log(`OK session=${ready.state.providerState.runtimeSessionId} events=${seen.length}`);

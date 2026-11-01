@@ -5,7 +5,7 @@ Requests travel to botmux through the remote-runner protocol; botmux applies
 its normal routing, mention rules and authorization. Destinations (chat,
 topic, bot) are never chosen here: they are always the current turn's.
 
-    botmux send [TEXT] [--images a.png ...] [--mention requester | --mention <id> ...]
+    botmux send [TEXT] [--images a.png ...] [--mention requester | --mention <id> ...] [--final]
     botmux history [--limit N] [--scope session|thread|chat|ambient] [--with-card-json]
     botmux quoted <om_id> [--raw]
     botmux bots list
@@ -81,7 +81,8 @@ def cmd_send(a):
         die("nothing to send")
     if len(text.encode()) > MAX_CONTENT_BYTES:
         die("message exceeds 32 KiB")
-    body = {"content": text, "responseKind": a.response_kind, "mention": "none"}
+    kind = "final" if a.final else a.response_kind
+    body = {"content": text, "responseKind": kind, "mention": "none"}
     if a.mention:
         if a.mention == ["requester"]:
             body["mention"] = "requester"
@@ -129,6 +130,8 @@ def main(argv=None):
     send.add_argument("--images", action="append", default=[], help="image path(s); repeat or comma-separate")
     send.add_argument("--mention", action="append", help="'requester', or a user id/email to @mention (repeatable)")
     send.add_argument("--response-kind", choices=["progress", "auxiliary"], default="progress")
+    send.add_argument("--final", action="store_true",
+                      help="this message IS the turn's final answer (once per turn; use when it needs images)")
 
     hist = sub.add_parser("history", help="read recent messages")
     hist.add_argument("--limit", type=int)

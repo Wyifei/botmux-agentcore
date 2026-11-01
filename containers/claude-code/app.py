@@ -10,12 +10,8 @@ from bedrock_agentcore.identity.auth import IdentityClient
 from bedrock_agentcore.runtime import BedrockAgentCoreApp, BedrockAgentCoreContext
 
 from botmux_container import Service, TurnRequest
+from botmux_container.turn_trace import end_turn_span, start_turn_span, untraced
 from claude_driver import ClaudeDriver
-
-try:
-    from opentelemetry import baggage, context as otel_context
-except ImportError:  # running without ADOT (local unit tests)
-    baggage = otel_context = None
 
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
 
@@ -34,19 +30,15 @@ app = BedrockAgentCoreApp(lifespan=lifespan)
 
 
 def _turn_start(req: TurnRequest):
-    # The async task keeps /ping at HealthyBusy while the turn runs; the
-    # session.id baggage tags the turn's spans for AgentCore Evaluations.
+    # The async task keeps /ping at HealthyBusy while the turn runs; the root
+    # span makes the whole turn one trace (botmux_container/turn_trace.py).
     task_id = app.add_async_task("turn", {"turnId": req.turn_id})
-    otel_token = None
-    if baggage is not None and req.runtime_session_id:
-        otel_token = otel_context.attach(baggage.set_baggage("session.id", req.runtime_session_id))
-    return task_id, otel_token
+    return task_id, start_turn_span(req)
 
 
-def _turn_end(token) -> None:
-    task_id, otel_token = token
-    if otel_token is not None:
-        otel_context.detach(otel_token)
+def _turn_end(token, terminal) -> None:
+    task_id, span = token
+    end_turn_span(span, terminal)
     app.complete_async_task(task_id)
 
 
@@ -63,7 +55,10 @@ def _token_fetcher():
 
     async def fetch(provider_name: str) -> str:
         client = IdentityClient(os.environ.get("AWS_REGION", ""))
-        return await client.get_api_key(provider_name=provider_name, agent_identity_token=wat)
+        # Called from hello (clone) and the git credential helper, outside any
+        # turn's trace: untraced, or each call would be a one-span trace.
+        with untraced():
+            return await client.get_api_key(provider_name=provider_name, agent_identity_token=wat)
 
     return fetch
 

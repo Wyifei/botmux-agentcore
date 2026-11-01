@@ -1,0 +1,372 @@
+# 技术设计：botmux Remote Runner on AgentCore
+
+本文记录两部分实现：
+
+- **Remote Runner provider**：和 botmux 跑在同一台机器上（AWS 上的 botmux 主机，或者本机）的 Node 进程，实现 botmux 的 `remote-runner` 协议，把 botmux 的会话和每一轮对话映射到 AgentCore Runtime。
+- **Claude Code 容器**：把 Claude Code 封装成一个 AgentCore Runtime，在 Instances 计算类型上为每个话题提供独立的实例和持久工作区。
+
+架构、使用方式和部署见 [`README.md`](../README.md)。设计决策的来由见 [`PLAN.md`](../PLAN.md)，阶段 0 对 AgentCore 行为的实测见 [`spike-results.md`](spike-results.md)。
+
+## 1. 设计约束
+
+| 约束 | 含义 |
+|---|---|
+| botmux 核心不改 | 只用 remote-runner 协议 v1 已经提供的能力。协议表达不了的（卡片停止按钮、语音、编排命令）就不做 |
+| 一个话题一个远端会话 | runtimeSessionId 由 botmux sessionId 确定性生成，同一个话题永远落到同一个 AgentCore 会话、同一块 EBS 卷 |
+| provider 不持久化任何东西 | 恢复所需的全部信息都放在 botmux 持久化的 backend state 里。唯一的外部状态是回收记录表（DynamoDB），它同时供回收 Lambda 使用 |
+| 无界面运行 CLI | 容器用 Claude Agent SDK 驱动 CLI（stream-json），不在 tmux 里跑交互式 TUI。终端画面由 provider 渲染 |
+| 凭证最小化 | 有写权限的 GitHub token 不进容器；容器里只有只读 token，而且只在 git 需要时按调用临时获取 |
+
+## 2. Remote Runner provider
+
+代码在 `provider/`，入口 `bin/botmux-agentcore-runner.mjs`，协议实现在 `src/runner.mjs`。
+
+### 2.1 进程模型
+
+- botmux worker 为每个会话启动一个 provider 子进程。stdin 上一行一个 JSON 命令，stdout 上一行一个 JSON 事件，诊断信息写 stderr。
+- 一个 provider 进程只服务一个 botmux 会话；进程退出不影响远端，远端那一轮会继续跑。
+- stdin 关闭（worker 退出）时 provider 直接退出，不取消远端工作。
+
+### 2.2 能力协商
+
+`hello` 时 provider 声明自己的能力，botmux 在命令里给出这个 bot 配置的 `requiredCapabilities`：
+
+| 能力 | 说明 |
+|---|---|
+| `start` `resume` `turn` `cancel` `detach` `reattach` `status` | 基础能力 |
+| `outbound_message` `outbound_message_explicit_mention` `outbound_message_final` | 容器内 `botmux send` |
+| `session_tool` `session_tool_schedule` `session_tool_schedule_actor` | 容器内 `botmux history / quoted / bots / skill / schedule` |
+| `terminal_screen` `terminal_input` `terminal_resize` | 渲染的终端画面、插话、停止 |
+| `turn_recovery` | 重启后接回正在执行的一轮 |
+
+botmux 对其中几类事件有"双方都声明"的要求：final 型 outbound、schedule 工具、schedule Actor 只有在 bot 的 `requiredCapabilities` 里也列出时才合法，否则 botmux 判定协议错误并结束会话。所以 provider 记下 `hello` 里的 `requiredCapabilities`（`hostRequired`），对没启用的请求**在本地拒绝**：把拒绝结果直接回给容器里等待的命令，不发给 botmux。
+
+### 2.3 会话标识和 backend state
+
+```
+runtimeSessionId = "bmx-" + botmuxSessionId   （非法字符替换为 -，不足 33 个字符补 0）
+remoteSessionId  = runtimeSessionId + "/g" + generation
+```
+
+provider 每次通过 `ready` / `status` / `final` / `lineage_changed` 上报 state，botmux 负责持久化：
+
+| 字段 | 含义 |
+|---|---|
+| `generation` | 计算代次，单调递增。容器进程变了（`bootId` 变化）就加一，botmux 用它丢弃旧代次的晚到事件 |
+| `agentThreadId` | Claude Code 的会话 ID。每轮以 `resume=<agentThreadId>` 启动 CLI，多轮对话靠它接续 |
+| `providerState.runtimeArn` / `qualifier` / `capacityProviderId` / `runtimeSessionId` / `botmuxSessionId` | 远端定位信息。恢复时以 state 里的值为准，不读当前环境变量 |
+| `providerState.bootId` | 上次见到的容器进程 ID |
+| `providerState.usageTotals` | 累计 token（输入、输出、缓存读、缓存写），用于卡片上的累计值 |
+| `providerState.activeTurn` | 正在执行的一轮，见 2.7。一轮结束就删除 |
+
+botmux 不允许 `providerState` 里出现名字含 `token` 或 `secret` 的键，也不存任何凭证。
+
+### 2.4 命令映射
+
+| 协议命令 | provider 的处理 |
+|---|---|
+| `start` | 回收记录登记 `active`，调用容器 `hello`（`expectExisting=false`，可带要 clone 的仓库）。工作区已属于别的会话时失败（`workspace_conflict`） |
+| `resume` | 见 2.6 |
+| `turn` | 回 `status: busy`，记录 `activeTurn` 并发 `lineage_changed`，然后提交并轮询，见 2.5 |
+| `cancel`（`/close`） | 取消正在执行的一轮（容器 `cancel_turn`），`StopRuntimeSession`，回收记录改为 `closed`。**只停不删**，卷留给"恢复会话" |
+| `detach`（daemon 正常停机） | 等当前这一轮收尾，不取消远端工作 |
+| `reattach` | 从 detached 回到 ready |
+| `status` | 返回当前状态和 state |
+| `outbound_message_result` / `session_tool_result` | 用容器 `tool_result` 转交给容器里等待的命令 |
+| `terminal_input` / `terminal_resize` | 见 2.8 |
+
+所有对 AgentCore 的调用都带 `runtimeUserId`（取 runtimeSessionId）。AgentCore 只有在调用方传了 `runtimeUserId` 时才给这次调用签发 workload access token，容器拿它去 Identity 取 GitHub token。
+
+### 2.5 一轮的执行
+
+1. **附件**：botmux 把飞书附件以 `<attachments><image path="…"/></attachments>` 的形式写进这一轮的内容，路径只在 botmux 宿主机上存在。provider 只读取 botmux 附件目录（`~/.botmux/data/attachments`）里的文件，合计不超过 20 MiB，随 `start_turn` 以 base64 发给容器，并把路径改写成容器里的 `/mnt/workspace/.botmux/attachments/<turnId>/<NN-文件名>`。
+2. **提交**：调用容器 `start_turn`。它按 turnId 幂等，传输失败最多重试 3 次（间隔 2、4 秒）；容器明确拒绝（比如 `busy`）则不重试。
+3. **轮询**：每秒调用一次 `poll(turnId, sinceSeq)`，按 seq 增量取事件，每次最多 200 条或 1 MiB。传输失败按 4 倍间隔（最多 10 秒）重试，连续失败超过 `AGENTCORE_POLL_GIVE_UP_MS`（默认 5 分钟）就以 `ambiguous` 结束这一轮。
+4. **事件映射**：
+
+| 容器事件 | 协议事件 |
+|---|---|
+| `thread` | 更新 `agentThreadId`，发 `lineage_changed` |
+| `progress` / `tool` / `tool_result` | `progress`。工具调用显示为 `⏺ 名称(参数…)`，结果显示第一行 `  └ …`，同时写进终端画面 |
+| `outbound` | `outbound_message`（先经过 2.2 的本地检查；final 型每轮最多一次） |
+| `session_tool` | `session_tool`（schedule 工具先经过本地检查，必要时带 `controllerOpenId`，见 2.9） |
+| `final` | `final`，带 state 和用量 |
+| `failure` | `failure`（`failed` / `ambiguous` / `cancelled`） |
+
+5. **用量**：`final` 的 `usage` 包括 `generation`、累计 `tokens`、本轮 `turnTokens`、模型和推理强度，以及 `context`（上下文占用：`usedTokens`、`windowTokens`、`percentUsed`）。`context` 原样取自 CLI 自己的 `/context` 统计，取不到就填 `null`，从不估算。
+6. **代次变化**：`poll` 返回的 `bootId` 和上次不同，说明容器进程换了，provider 先发 `lineage_changed`（generation 加一），再转发后续事件。
+
+### 2.6 恢复会话和远端资源消失
+
+`resume` 有两种模式：`reattach`（daemon 或 worker 重启后自动重连，以及 `/close` 路径）和 `rebuild`（用户点"恢复会话"）。
+
+```
+查回收记录 ── deleted ──────────────▶ 远端已回收（workspace_expired）
+     │
+     ▼ 标记 active，调用 hello(expectExisting=true)
+     ├─ ResourceNotFoundException ──▶ runtime 已删除（runtime_gone），回收记录标 deleted
+     ├─ workspace ≠ matched ────────▶ 挂上来的是一块空盘（workspace_lost）：
+     │                                立刻 DeleteCapacityProviderSession，回收记录标 deleted
+     └─ matched ──▶ observeBoot（rebuild 时强制 generation 加一）
+                    ├─ 有 activeTurn 且是 reattach ──▶ 恢复这一轮（2.7）
+                    └─ 否则 ready
+```
+
+- **为什么先查回收记录**：用一个已经删除的 runtimeSessionId 调用 AgentCore，不会报错，而是悄悄新建一台实例和一块空卷。只有回收记录知道这个会话是否已被删除。
+- **工作区归属标记**：容器第一次 `hello` 时把 botmux sessionId 写进 `/mnt/workspace/.botmux/session.json`。恢复时如果标记不存在或不一致，说明不是原来的卷，provider 绝不把它当成原来的对话。
+- **远端已消失时**：
+  - `rebuild`：直接失败，提示在话题里发新消息开新会话。
+  - `reattach`：进入**墓碑**状态，照常报告 `ready`，这样 botmux 的 `/close` 能完成（不存在远端工作，"已取消"不证自明）；之后每一轮都失败，提示先 `/close` 再发新消息；`cancel` 在墓碑状态下不调用任何远端接口。
+
+### 2.7 turn_recovery
+
+目标是：provider 或 botmux 意外退出（不是正常 detach）后，正在执行的那一轮能接回来。
+
+- **记录**：`turn` 开始时，provider 把 `{turnId, dispatchAttempt, startedAtMs, trustedCaller, lastSeq}` 写进 `providerState.activeTurn` 并发 `lineage_changed`，由 botmux 持久化。`trustedCaller` 只保留 botmux 在 `recoveredTurn` 里接受的三个字段（`requestUserOpenId`、`requestLarkAppId`、`senderType`），从不回写 `botOwner`，那是 botmux 每轮重新核实的。
+- **断点**：每转发一条事件更新内存里的 `lastSeq`，每 30 秒或每 50 条事件持久化一次（发 `lineage_changed`）。
+- **清除**：`final` 携带的 state 里已经删掉 `activeTurn`；`failure` 之后再发一次 `lineage_changed`；`cancel` 在报告 closed 之前删掉。
+- **恢复**：`resume`（reattach）时如果 state 里有 `activeTurn`，provider 在 `ready` 里带上 `recoveredTurn`（`generation` 取当前 state 的代次），然后从 `lastSeq` 继续轮询。三种情况都由容器的 `poll` 统一给出结果：
+  - 这一轮还在跑，或停机期间已经跑完：拿到剩余事件和 `final`，结果照常回到飞书；
+  - 容器在此期间重启过：`poll` 返回 `instance_restarted`（`ambiguous`）；
+  - 这一轮从没到达容器：`poll` 返回 `unknown_turn`，以 `ambiguous` 结束。
+- **代价**：上次持久化之后已经转发过的事件会再发一次，卡片上最多重复 50 条进度。
+
+### 2.8 终端画面、插话和停止
+
+远端没有真实终端，provider 自己渲染一块画面（`src/screen.mjs`）：
+
+- **内容**：每轮开头一行 `› <这一轮的内容>`，之后是进度、工具调用（青色）、工具结果（灰色，出错时红色）、插话（黄色）、结束行（`✔` / `✗`）。只保留最近 2000 行。输出里的控制字符会被去掉，模型的输出没法移动光标。
+- **布局**：画面行数固定为 `rows`：正文取最后几行，按 `cols` 折行（中日韩等宽字符算两个单元格），然后是一条分隔线和一行输入行。输入行为空时显示提示（"回车插话 / Ctrl+C 停止"，或"本轮已结束，请在飞书里继续"）。
+- **发送**：每次发完整画面（`terminal_screen`），不发增量；`sequence` 单调递增，最多每秒 2 次，期间的变化合并到下一次。画面只用于显示，一轮是否结束仍以 `final` / `failure` 为准。
+- **`terminal_resize`**：校验 generation 后按新尺寸重绘，并以 `status` 应答。
+- **`terminal_input`**：输入是原始字节，provider 自己做行编辑：
+  - 可见字符追加到输入行，退格（`0x7f` / `0x08`）删除最后一个字符；
+  - 回车：把这一行交给容器 `inject_input`，排进正在进行的这一轮；没有正在进行的一轮时，只在画面上提示；
+  - Ctrl+C（`0x03`）或单独的 Esc：调用容器 `interrupt_turn`；
+  - 方向键、功能键、粘贴标记等转义序列一律跳过；
+  - 不是当前 generation 的输入直接丢掉；每条输入都以 `status` 应答。
+
+### 2.9 容器内 botmux 命令的转发
+
+- **outbound_message**：`botmux send` 的请求原样转发，路由（哪个群、哪个话题）完全由 botmux 根据这一轮决定。`--final` 对应 `responseKind: "final"`：bot 没启用 `outbound_message_final`，或者这一轮已经发过一次，就在本地拒绝。botmux 回执 `delivered` 后，后面的协议 `final` 只用来结束这一轮，正文不会重复投递。
+- **session_tool**：bot 没启用 `session_tool_schedule` 时，schedule 工具在本地拒绝。`controllerOpenId`（schedule Actor）只在同时满足以下条件时才带上：bot 启用了 `session_tool_schedule_actor`；这一轮是 bot 发起的（`senderType: bot`）；botmux 在这一轮的 `trustedCaller.botOwner` 里给出了 owner（要求接收方 bot 配了 `botActorOwnerBindings`）。值只来自这个字段，从不取自消息正文或模型参数；botmux 还会再核对这个人能不能操作。
+
+### 2.10 AWS 凭证
+
+provider 用宿主机的默认凭证链（`@aws-sdk/credential-provider-node`）：在 botmux 主机上就是实例角色，在本机就是本机配置的凭证。每份凭证最多缓存 5 分钟（`src/credentials.mjs`）。默认凭证链对没有过期时间的凭证（比如 `aws configure` 写入的临时 key）会永久缓存，用户在终端里刷新凭证后，长时间运行的 provider 仍会一直用过期的那份。
+
+## 3. Claude Code 容器
+
+### 3.1 镜像
+
+`containers/claude-code/Dockerfile`，arm64，基础镜像 `python:3.12-slim-bookworm`：
+
+| 组成 | 用途 |
+|---|---|
+| `git`、`ripgrep`、`curl` | CLI 常用工具 |
+| `otelcol-contrib`（固定版本） | 接收 CLI 自带的 OTLP metrics，签名后发到 CloudWatch |
+| `/opt/mcp-proxy` 里的 `mcp-proxy-for-aws` | 以 SigV4 连接 AgentCore Gateway；单独的 venv，不受服务的依赖和 ADOT 插桩影响 |
+| `claude-agent-sdk`（内置 Claude Code CLI）、`bedrock-agentcore`、`openinference-instrumentation-claude-agent-sdk`、`aws-opentelemetry-distro` | 驱动 CLI、AgentCore 入口、trace |
+| `/usr/local/bin/botmux`、`git-credential-botmux`、`mcp-proxy-lenient` | 见 3.6–3.8 |
+
+主要环境变量：
+
+| 变量 | 作用 |
+|---|---|
+| `CLAUDE_CODE_USE_BEDROCK=1` | CLI 调用 Bedrock |
+| `CLAUDE_CONFIG_DIR=/mnt/workspace/.claude` | CLI 的配置、对话记录和技能都放在持久卷上 |
+| `IS_SANDBOX=1` | 允许以 root 使用 `bypassPermissions`。Instances 上容器里的 root 没有 Linux capabilities，实例本身就是隔离边界 |
+| `OTEL_PYTHON_STARLETTE_EXCLUDED_URLS=invocations,ping` | 不为 HTTP 请求生成 span，见 3.9 |
+| `OTEL_BAGGAGE_SPAN_ATTRIBUTE_KEYS=user.id,botmux.turn_id` | 让 ADOT 把这两个 baggage 写到每个 span 上 |
+
+启动顺序（`common/entrypoint.sh`）：先启动 otelcol 并等它健康（最多 30 秒，失败只记日志，不阻塞），再以 `opentelemetry-instrument python app.py` 启动服务。
+
+### 3.2 `/invocations` 接口
+
+AgentCore 把每次 `InvokeAgentRuntime` 交给 `app.py` 的入口，`Service.handle` 按 `op` 分发（`common/botmux_container/service.py`）。成功的响应是 `{ok: true, bootId, …}`，失败是 `{ok: false, error: {code, message}}`，provider 把后者当作 `ContainerOpError`，不重试。
+
+| op | 请求 | 响应 / 行为 |
+|---|---|---|
+| `hello` | `botmuxSessionId`、`expectExisting`、`repository?` | `agentKind`、`cliVersion`、`workspace`（`created` / `matched` / `lost`）、`repository`（clone 结果）。只有工作区不是 `lost` 时才会 clone |
+| `start_turn` | `turnId`、`prompt`、`resumeThreadId?`、`model?`、`reasoningEffort?`、`attachments?`、`caller` | `{accepted, duplicate}`。同一个 turnId 重复提交返回 `duplicate`；已有一轮在跑时返回 `busy` |
+| `poll` | `turnId`、`sinceSeq` | `{events, done}`。这一轮没结束、但当前进程里没有对应任务时（容器换过进程），补一条 `instance_restarted` 失败并标记结束 |
+| `cancel_turn` | `turnId` | 先尝试干净中断（等 10 秒），不行再取消任务 |
+| `status` | — | `activeTurnId`、`lastThreadId` |
+| `tool_result` | `turnId`、`operationId`、`result` | 交给容器里等待的 `botmux` 命令 |
+| `inject_input` | `turnId`、`text`（最多 8000 字符） | 排进正在进行的这一轮，并在进度里加一行"↳ 用户插话：…"；这一轮已在结束时返回 `not_accepting_input` |
+| `interrupt_turn` | `turnId` | `{interrupted}` |
+
+### 3.3 工作区布局
+
+```
+/mnt/workspace/                      EBS 卷，按会话持久，跨实例重启
+├── project/                         CLI 的工作目录；配置了仓库时是它的 checkout
+├── .claude/                         CLAUDE_CONFIG_DIR
+│   ├── projects/…/<thread>.jsonl    Claude Code 的对话记录（resume 读它）
+│   └── skills/<name>/SKILL.md       从 Registry 同步的技能
+└── .botmux/
+    ├── session.json                 工作区归属标记（botmuxSessionId）
+    ├── thread.json                  最近一次的 agentThreadId
+    ├── turns/<turnId>/events.jsonl  每轮的事件日志（seq 从 1 递增）
+    ├── turns/<turnId>/done          结束标记
+    ├── attachments/<turnId>/        这一轮的飞书附件
+    └── registry-skills.json         由同步安装的技能清单
+```
+
+`/mnt/workspace` 以外的东西（`/tmp`、系统目录里装的软件包、后台进程）不会跨实例保留。
+
+### 3.4 一轮在容器里怎么跑
+
+- `start_turn` 校验完参数、建好事件日志后立即返回；这一轮在后台的 asyncio 任务里运行。
+- 任务运行期间，`app.add_async_task` 让 AgentCore 的 `/ping` 报告 `HealthyBusy`，实例不会在这一轮进行中因空闲被回收。
+- 驱动产生的每个事件都追加到事件日志，带递增的 seq。日志在持久卷上，provider 断开多久都能从断点读。
+- 每轮必须以一个 `final` 或 `failure` 收尾：驱动没有发就补一个 `no_final` 失败；被取消补 `cancelled`；驱动抛异常补 `driver_error`。
+- 结束时，根 span 和用量 span 由 `on_task_end` 钩子根据这条收尾事件补齐（3.9）。
+
+### 3.5 Claude Code 驱动
+
+`containers/claude-code/claude_driver.py`，基于 Claude Agent SDK 的 `ClaudeSDKClient`。
+
+**每轮一次连接**：`connect` → `query(prompt)` → 读取响应 → 读上下文占用 → `disconnect`。主要选项：
+
+| 选项 | 值 |
+|---|---|
+| `resume` | 上一轮的 `agentThreadId`，CLI 从卷上的对话记录接上 |
+| `permission_mode` | `bypassPermissions` |
+| `system_prompt` | `claude_code` 预设，末尾追加一段远程运行说明：最终回复会自动送达飞书；有哪些 `botmux` 子命令可用；`--final` 只在答案需要附图时用；`/mnt/workspace` 以外不持久；git 只读、写 GitHub 要用 `github___` 工具 |
+| `setting_sources` | `user`、`project`（加载卷上的技能和仓库里的 CLAUDE.md） |
+| `mcp_servers` | `agentcore`：经 `mcp-proxy-lenient` 连到 Gateway（3.8） |
+| `env` | `BOTMUX_TURN_ID`（容器内 `botmux` 命令据此找到这一轮）、清空 `PYTHONPATH`（免得 ADOT 插桩 CLI 运行的每个 Python 程序）、CLI 的 OTLP metrics 配置、`OTEL_RESOURCE_ATTRIBUTES` 里的 `user.id`、`CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS=1` |
+
+每轮开始前先同步 Registry 技能（3.7），有变化时发一条进度 `📚 Registry skills: +名称 -名称`。
+
+**消息到事件**：`init` 系统消息和每个 `ResultMessage` 提供 `thread`；assistant 文本是 `progress`；工具调用是 `tool`（参数截断到 4000 字符）；工具结果是 `tool_result`。
+
+**插话和这一轮什么时候结束**：一轮里插了话，CLI 有两种处理方式：把插话并进正在进行的回复（只出一个 `ResultMessage`），或者答完当前回复后再单独回复一次（再出一个 `ResultMessage`）。驱动靠 CLI 的会话状态帧 `session_state_changed`（`running` / `idle`，"idle" 表示不再欠任何回复）区分：
+
+```
+loop:
+  读一个响应（receive_response，到 ResultMessage 为止）
+  结束条件：这一轮没有插话 / 被中断 / 已见 idle / 这个响应里没有结果
+  否则继续读下一个响应；它的第一帧最多等 60 秒，等到 idle 或超时都算结束
+```
+
+决定结束时先把这一轮标为"正在结束"，此后的插话和中断都会被拒绝，不会丢进已经断开的连接。用量把这一轮所有 `ResultMessage` 加起来（输入含缓存读写，费用取最后一次）。
+
+**中断**：`interrupt()` 让 CLI 停下当前这一步，这一轮以 `failure`（`interrupted`，`cancelled`）收尾，会话不关闭。
+
+**上下文占用**：结束、断开之前调用 `get_context_usage()`（10 秒超时），把 `totalTokens`、`maxTokens`、`percentage` 作为 `usedTokens`、`windowTokens`、`percentUsed` 放进收尾事件的用量里。失败只记日志，不影响收尾。
+
+### 3.6 工具 socket：容器内的 `botmux` 命令和 git 凭证
+
+服务在 `/tmp/botmux-tool.sock`（权限 `600`）上监听，一个连接一个 JSON 请求、一个 JSON 应答（`common/botmux_container/tools.py`）。
+
+- **`botmux` 命令**（`common/bin/botmux`）：`send`（文字、最多 4 张图片合计 2 MiB、@提及、`--final`）、`history`、`quoted`、`bots list`、`skill …`、`schedule …`。请求带上环境变量里的 `BOTMUX_TURN_ID`，服务把它写成这一轮的 `outbound` / `session_tool` 事件，provider 转发给 botmux，结果经 `tool_result` 回来，命令最多等 180 秒。目标群、话题和权限都由 botmux 决定，命令里没有任何路由参数。
+- **git 凭证**（`common/bin/git-credential-botmux`）：镜像全局配置 `credential.https://github.com.helper botmux`。git 需要凭证时，helper 发 `git_credential` 请求（只认 `https://github.com`）。服务在本地处理这个请求，不写进事件日志：用最近一次调用的 workload access token 去 Identity 取只读 PAT，返回 `x-access-token` / token。只在有正在执行的一轮时才应答；拿不到时 helper 静默退出，git 当作没有凭证。
+
+### 3.7 仓库 clone 和技能同步
+
+- **clone**（`repo.py`）：`hello` 带了仓库时（`owner/name` 或 `https://github.com/…`，可选分支），只要 `project/` 还不是 git checkout 且为空，就用只读 PAT clone：token 只放进这一次命令的 `http.extraHeader`，不写进 `.git/config` 或环境变量；用 `--filter=blob:none`，先 clone 到临时目录再改名，最多 180 秒；错误信息里的 token 会被替换掉。
+- **技能同步**（`skills.py`）：Claude Code 只从固定目录加载技能，通过 Registry MCP 读到的技能只是一段文本。所以每轮开始前，服务列出 Registry 里已审批的 `SKILL` 记录，批量读取，把每条记录的 `SKILL.md` 写到 `$CLAUDE_CONFIG_DIR/skills/<name>/`。只替换或删除自己安装过的技能（清单在 `registry-skills.json`），不覆盖同名的手工技能。Registry 出错不阻塞这一轮。
+
+### 3.8 GitHub MCP（经 Gateway）
+
+- Gateway 用 IAM 认证，有两个目标：`github`（GitHub 托管的 MCP，`https://api.githubcopilot.com/mcp/`，Gateway 从 Identity 取读写 PAT，以 `Authorization: Bearer …` 注入）和 `registry`（Agent Registry 的 MCP，用 Gateway 角色签名）。
+- 容器里的 `mcp-proxy-lenient` 是 `mcp-proxy-for-aws` 加一个补丁：在 `list_tools` 结果里去掉每个工具的 `outputSchema`。GitHub 的工具声明了 outputSchema，但经 Gateway 只返回文本结果；代理内部的 MCP 客户端（mcp 1.30 的 `ClientSession`）会拒绝"声明了 schema 却没有结构化内容"的结果。
+- 代理以 `PYTHONPATH=""`、`OTEL_SDK_DISABLED=true` 运行，不受服务插桩的影响。
+
+### 3.9 可观测性的实现
+
+**一轮一个 trace**（`common/botmux_container/turn_trace.py`）：
+
+- provider 每秒调用一次 `poll`。如果每个 HTTP 请求都生成一个 server span，一个会话会被拆成成百上千个只有一个请求的 trace。所以关掉 `/invocations` 和 `/ping` 的 Starlette 埋点。
+- 这一轮的任务开始时（`on_task_start`），在一个**全新的** context 里开根 span `botmux.turn`（SERVER），并把 `session.id`（runtimeSessionId）、`user.id`、`botmux.turn_id` 放进 baggage。之后技能同步的 AWS 调用、OpenInference 的 AGENT span 和 TOOL span 都是它的子 span。
+- 结束时（`on_task_end`）写 `botmux.turn.status`；失败时标 ERROR，并写 `error.type`。
+- `hello` 的 clone 和 git helper 的取 token 调用不属于任何一轮，在 `untraced()` 里执行（设置 OpenTelemetry 的 suppress-instrumentation 标记），不生成单个调用组成的 trace。
+
+**控制台汇总视图的 token**：GenAI Observability 的 Sessions 页、Agent 概览页和 trace 顶部的合计，只统计 `kind = CLIENT` 且带 `gen_ai.request.model` 的 span（它预期每次模型调用一个 CLIENT span）。Claude Code 在 CLI 子进程里调用模型，Python 这边看不到逐次调用，OpenInference 的 AGENT span 又是 INTERNAL。所以每轮结束时补一个 CLIENT span `chat <模型>`：
+
+- 时间范围和根 span 一致，字段有 `gen_ai.operation.name=chat`、`gen_ai.request.model`、`gen_ai.usage.input_tokens`（含缓存，符合 OpenTelemetry GenAI 语义）、`gen_ai.usage.output_tokens`、`gen_ai.usage.cache_read.input_tokens`、`gen_ai.usage.cache_write.input_tokens`、`botmux.usage.aggregated=true`，以及 `session.id`、`user.id`、`botmux.turn_id`。
+- 只写这一轮的值，不写会话累计值；AGENT span 不被汇总，所以不会重复计算。
+- 收尾事件没有用量时不补这个 span。
+
+**CLI 自带的 metrics**：CLI 的 OTLP metrics 只发往容器内的 otelcol（`127.0.0.1:4318`），日志事件和 trace 导出都关掉。otelcol 用执行角色签名，同时写 EMF（命名空间 `botmux-agentcore/CodingAgents`）和 CloudWatch 的 OTLP metrics 端点（Coding Agent Insights）。邮箱形状的 `user.id` 会被复制成 `user.email`。
+
+## 4. 基础设施
+
+一个 CDK 栈 `BotmuxAgentCore`（`infra/cdk/lib/stack.mjs`）。
+
+| 部分 | 实现要点 |
+|---|---|
+| 网络 | 新 VPC（2 个可用区、1 个 NAT、S3 网关端点），安全组只允许出站 |
+| 镜像 | `@aws/agentcore-cdk` 的构建组件：`containers/` 打包为 S3 资产 → 自定义资源触发 CodeBuild（ARM64、SMALL、Docker 层缓存）→ 推到 KMS 加密的 ECR 仓库 `botmux/claude-code`。tag 是源码哈希，触发的 Lambda 最多等 14 分钟 |
+| 计算 | capacity provider（`LINUX_ARM64`、实例规格、`idleInstanceTimeout`、每个会话一块 gp3 加密卷）+ runtime（会话空闲超时、卷挂到 `/mnt/workspace`、环境变量）。capacity provider 的计算配置只能在创建时设置 |
+| 执行角色 | 拉镜像、写运行时日志和 span、PutMetricData、调用 Bedrock、workload identity、InvokeGateway、读 Registry 技能（`ListDiscoverableRegistryRecords`、`GetDiscoverableRegistryRecord`）、取**只读** PAT |
+| Gateway 角色 | 取**读写** PAT、调用 Registry MCP |
+| 日志 | 运行时日志组和 CLI metrics 日志组用同一把 KMS 密钥，统一设置保留期；运行时日志组可能已由 AgentCore 创建，所以用自定义资源"不存在才创建" |
+| 回收 | DynamoDB 回收记录表（按 runtimeSessionId，开启 PITR，删除栈时保留）+ 每小时运行的 Lambda + 三个告警 |
+| provider 权限 | 托管策略和可 assume 的角色：调用 runtime、`StopRuntimeSession`、删除本 capacity provider 的会话、读写回收记录表 |
+| botmux 主机（可选，`botmux:hostEnabled`） | 见下文 |
+
+**botmux 主机**（`BotmuxAgentCoreStack.botmuxHost`）：在 AWS 上跑 botmux 和 provider，调用链变成"飞书 ⇄ botmux（EC2）⇄ provider ⇄ AgentCore"。
+
+- **网络**：放在私有子网，没有公网 IP，安全组没有入站规则。botmux 用出站长连接接飞书，provider 出站调用 AgentCore，都不需要入站。人只能通过 SSM Session Manager 登录，Dashboard 和 Web 终端用 SSM 端口转发访问。
+- **权限**：实例角色 = `AmazonSSMManagedInstanceCore` + provider 托管策略 + 中转桶只读。provider 的默认凭证链直接用实例角色，主机上不放任何 AWS 密钥。
+- **user data**（只在首次启动时运行）：
+  1. 安装 git、jq，以及固定版本、校验过 sha256 的 Node（provider 要用；botmux 本身是自包含二进制，不依赖 Node）；
+  2. 生成 `/opt/botmux-agentcore/update-provider.sh` 并运行：从中转桶的 `provider/` 同步代码，然后 `npm ci --omit=dev`；
+  3. 写出 `/opt/botmux-agentcore/bots.agentcore.json`：AgentCore bot 的配置片段，部署输出已经填好，用户在 `botmux setup` 之后合并进 `bots.json`；
+  4. 以 `ec2-user` 运行 botmux 官方安装脚本（`botmux:botmuxVersion` 可以固定版本）；
+  5. `loginctl enable-linger ec2-user`，让 botmux 的用户级服务在没有登录会话时也能运行。
+- **provider 的发布**：`BucketDeployment` 在每次部署时把 `provider/`（不含 `node_modules` 和测试）同步到中转桶的 `provider/`。主机不会自动更新，部署后在主机上运行 `update-provider.sh`，再重启 botmux。实例在发布完成后才创建，所以首次启动时代码一定已经在桶里。
+- **中转桶的 `uploads/`**：给用户上传文件用（自己构建的 botmux、配置文件），7 天后自动删除。SSM 会话不支持 scp，所以文件走这个桶中转。
+- **不被误替换**：botmux 的状态（`~/.botmux` 下的 `bots.json`、会话数据库、日志）在根卷上，实例被替换就全丢了。所以 AMI 固定在 `cdk.context.json` 里（`cachedInContext`），不会因为 Amazon Linux 发了新版本而替换实例；实例开启了终止保护；user data 的变化不会触发替换。
+
+**回收 Lambda**（`reaper/src/reaper.mjs`）：
+
+1. `closed` 超过保留期：先做条件更新，把记录从 `closed` 改成 `deleting`（要求 `closedAt` 没变，这样同时发生的"恢复会话"会赢），再 `DeleteCapacityProviderSession`，最后标 `deleted`。删除失败就把记录退回 `closed`。
+2. `active` 但超过 `staleDays` 没有消息：只告警。
+3. 带本 capacity provider 标签、但回收记录里没有（或已标 deleted）的托管实例和卷：只告警（孤儿）。查询时必须带 `IncludeManagedResources`，否则看不到这些资源。
+
+每次运行输出一行 EMF，指标在 `botmux-agentcore/Reaper`。
+
+## 5. 和原生 botmux 的功能差异
+
+原生是指 botmux 和 CLI 跑在同一台机器上（pty、tmux 等本机后端）。下面是 AgentCore 远端运行时的差异，依据是 botmux 源码和本仓库的实现。
+
+| 能力 | 原生（同机） | AgentCore 远端 | 原因 / 说明 |
+|---|---|---|---|
+| 支持的 CLI | 20 多种适配器 | 只有 Claude Code | Codex 容器是第二期 |
+| 隔离 | 所有会话共用一台机器和一套文件系统 | 每个话题一台 EC2 和一块 EBS 卷 | 话题之间互不影响，实例是隔离边界 |
+| 启动延迟 | 秒级 | 新话题，以及空闲停机后的第一条消息，大约 55–100 秒 | 要开一台 EC2 并挂卷 |
+| 流式卡片 | 进度、终端截图原样回传 | 进度、工具调用和结果、token 用量、上下文占用都有；截图是 provider 渲染的画面 | 远端是无界面模式，没有真实终端 |
+| Web 终端 | 可写的真终端，完整 TUI（菜单、快捷键、`/` 命令） | 只读画面，加两种操作：回车插话、Ctrl+C / Esc 停止当前这一步。一轮结束后不能在终端里开下一轮 | 一轮只能由 botmux 发起；完整 TUI 要在 tmux 里跑交互式 CLI，和 SDK 驱动的方式冲突 |
+| 卡片上的停止按钮（轮内打断） | 支持 | 不支持 | botmux 对 remote-runner 的轮内打断固定返回 unsupported，协议里没有"只停这一轮"的命令。只能用 Web 终端里的 Ctrl+C / Esc |
+| `/adopt` 接管本机终端里的会话 | 支持 | 不适用 | 远端的 CLI 由 provider 启动，不存在"别人启动、要被接管"的进程 |
+| `/relay` 换群 | 支持 | 应该可用，未实测 | relay 走 detach / reattach，和后端无关；runtimeSessionId 不随群变化。只能在空闲时进行 |
+| 零注入模式 | 支持 | 不可用 | botmux 只允许本机后端开零注入，remote-runner bot 配 `promptInjection: none` 会被拒绝 |
+| 多话题编排：当编排者 | 支持 | 不支持 | 需要 `botmux dispatch` / `report` / `observe` 和飞书任务，remote-runner 的 session_tool 白名单里没有，容器里也没有飞书凭证 |
+| 多话题编排：当子 bot | 支持，完成后自动回报 | 能接活、能回复，但不能标记飞书任务完成，也不能用 `report` 回报编排者 | 同上；零注入的自动回报也用不了 |
+| 定时任务 | 支持 | 支持。由 bot 发起的那一轮要替 owner 管理定时任务，需要 bot 配置 `botActorOwnerBindings` | schedule Actor 只认 botmux 核实过的 owner |
+| 发消息 | 文字、图片、文件、语音、ask 卡片 | 文字和图片（最多 4 张，合计 2 MiB）；带图的最终回复用 `--final` | outbound_message 协议只支持文字和图片 |
+| 语音总结（TTS） | 支持 | 不支持 | 🔊 按钮让模型调用 `botmux send --voice`，协议不允许发语音 |
+| 代码和 git | 本机代码库、git worktree、本机所有凭证 | 卷上 clone 的仓库；git 只读，写 GitHub（分支、提交、PR）走 Gateway 的 MCP 工具；没有 worktree | 有写权限的 token 不进容器；worktree 是本机后端的机制 |
+| MCP 和技能 | 本机 CLI 的全部配置 | Gateway 上的 GitHub、Registry 两个目标，以及从 Registry 同步的技能；本机的 MCP 和技能用不了 | 远端只看得到卷上和 Gateway 上的东西 |
+| Oncall 排查 | 在绑定的项目目录里，能访问本机和内网 | 只有 clone 下来的仓库；容器只能出公网，碰不到本机和内网 | 要查线上数据，得在 Gateway 上挂对应的 MCP，或者打通网络 |
+| 权限模式 | 按 CLI 配置，可以弹出权限确认 | 固定 `bypassPermissions`，不弹确认 | 无人值守运行，实例本身就是隔离边界 |
+| 重启时正在执行的一轮 | 本机后端常驻，进程不随 daemon 退出 | `turn_recovery`：从断点继续拉取结果；最多重复 50 条进度 | 见 2.7 |
+| 对话和工作区的保留 | 一直在本机磁盘上 | 在话题的卷上；`/close` 满 7 天后卷被删除，之后无法恢复 | 回收 Lambda 释放卷，控制成本 |
+| 可观测性 | 本机日志 | 每轮一个 trace（含 token），GenAI Observability 的会话、agent 汇总，Coding Agent Insights 按用户统计 | 见 3.9 |
+
+## 6. AgentCore 的行为约束（实现依赖的事实）
+
+| 事实 | 影响 |
+|---|---|
+| 用已删除的 runtimeSessionId 调用会悄悄新建实例和空卷 | 恢复前必须先查回收记录；容器用归属标记做第二道检查 |
+| `StopRuntimeSession` 只重启容器，实例和卷还在 | `/close` 只停不删；实例靠 `idleInstanceTimeout` 停止，卷靠回收 Lambda 删除 |
+| `DeleteCapacityProviderSession` 删除实例和卷 | 唯一真正释放卷的操作 |
+| capacity provider 的计算配置只能在创建时设置 | 改实例规格、卷大小、实例空闲超时会替换 capacity provider，删除所有会话和卷 |
+| 实例和卷是 EC2 托管资源，默认看不到 | 查询必须带 `IncludeManagedResources`（CLI 为 `--include-managed-resources`） |
+| 只有调用时传了 `runtimeUserId`，才会签发 workload access token | provider 每次调用都传；容器取 Identity 凭证依赖它 |
+| `BatchGetDiscoverableRegistryRecord` 没有单独的 IAM 操作，按每条记录检查 `GetDiscoverableRegistryRecord` | 执行角色要对 `registry/<id>/record/*` 授权 |
+| Registry 的更新接口要求每个字段都包成 `{"optionalValue": …}` | `publish_skill.py` 原地更新记录时逐层包装 |

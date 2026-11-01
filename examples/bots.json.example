@@ -8,7 +8,13 @@
     "cliPathOverride": "/absolute/path/to/botmux-agentcore/provider/bin/botmux-agentcore-runner.mjs",
     "remoteRunner": {
       "expectedProvider": "agentcore",
-      "handshakeTimeoutMs": 300000
+      "handshakeTimeoutMs": 300000,
+      "requiredCapabilities": [
+        "start", "resume", "turn", "cancel", "detach", "reattach", "status",
+        "outbound_message", "outbound_message_explicit_mention", "outbound_message_final",
+        "session_tool", "session_tool_schedule", "session_tool_schedule_actor",
+        "turn_recovery"
+      ]
     },
     "env": {
       "AGENTCORE_RUNTIME_ARN": "<stack output RuntimeArn>",

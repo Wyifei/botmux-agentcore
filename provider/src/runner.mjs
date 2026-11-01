@@ -7,6 +7,7 @@
 // needed to resume lives in the backend state botmux persists.
 import { ContainerOpError } from './agentcore-client.mjs';
 import { defaultAttachmentsRoot, extractAttachments } from './attachments.mjs';
+import { Screen, parseInput } from './screen.mjs';
 
 export const PROTOCOL = 'botmux.remote-runner';
 export const VERSION = 1;
@@ -14,12 +15,22 @@ export const PROVIDER = 'agentcore';
 export const CAPABILITIES = [
   'start', 'resume', 'turn', 'cancel', 'detach', 'reattach', 'status',
   // The in-container `botmux` shim (send / history / quoted / bots / skill / schedule).
-  'outbound_message', 'outbound_message_explicit_mention', 'session_tool', 'session_tool_schedule',
+  'outbound_message', 'outbound_message_explicit_mention', 'outbound_message_final',
+  'session_tool', 'session_tool_schedule', 'session_tool_schedule_actor',
+  // A rendered screen of the turn; input is type-ahead into the running turn.
+  'terminal_screen', 'terminal_input', 'terminal_resize',
+  'turn_recovery',
 ];
 
 const ERROR_CODE_RE = /^[a-z][a-z0-9._-]{0,127}$/;
 const MAX_MESSAGE = 2000;
 const START_TURN_ATTEMPTS = 3;
+const SCREEN_MIN_INTERVAL_MS = 500;
+// The running turn's last forwarded event seq is persisted (lineage_changed)
+// this often, so a recovered turn replays at most this much progress.
+const RECOVERY_PERSIST_MS = 30_000;
+const RECOVERY_PERSIST_EVENTS = 50;
+const OPEN_ID_RE = /^ou_[A-Za-z0-9_-]{1,160}$/;
 
 /** AgentCore runtimeSessionId for a botmux session: stable, >= 33 chars. */
 export function runtimeSessionIdFor(botmuxSessionId) {
@@ -72,13 +83,45 @@ export function progressText(event) {
   return '';
 }
 
+/**
+ * The part of a turn's trustedCaller that botmux accepts back in
+ * `recoveredTurn`. botOwner is never echoed: it is host-attested per turn.
+ */
+function recoverableCaller(caller) {
+  const { requestUserOpenId, requestLarkAppId, senderType } = caller ?? {};
+  if (typeof requestUserOpenId !== 'string' || !requestUserOpenId || typeof requestLarkAppId !== 'string'
+      || !requestLarkAppId || !['user', 'bot'].includes(senderType)) return undefined;
+  return { requestUserOpenId, requestLarkAppId, senderType };
+}
+
+/** The CLI's own context-window numbers (`/context`), or null; never estimated. */
+function contextUsage(raw) {
+  if (!raw || !Number.isSafeInteger(raw.usedTokens) || raw.usedTokens < 0) return null;
+  const windowOk = Number.isSafeInteger(raw.windowTokens) && raw.windowTokens > 0;
+  const percentOk = typeof raw.percentUsed === 'number' && raw.percentUsed >= 0 && raw.percentUsed <= 100;
+  return {
+    usedTokens: raw.usedTokens,
+    ...(windowOk ? { windowTokens: raw.windowTokens } : {}),
+    ...(percentOk ? { percentUsed: raw.percentUsed } : {}),
+  };
+}
+
 export class Runner {
   constructor({
     client, ledger, config, emit,
     sleep = ms => new Promise(r => setTimeout(r, ms)),
     log = () => {},
     attachmentsRoot = defaultAttachmentsRoot(),
+    now = () => Date.now(),
+    setTimer = (fn, ms) => setTimeout(fn, ms),
   }) {
+    this.now = now;
+    this.setTimer = setTimer;
+    this.hostRequired = new Set();
+    this.screen = new Screen();
+    this.screenSequence = 0;
+    this.screenTimer = null;
+    this.lastScreenAt = 0;
     this.client = client;
     this.attachmentsRoot = attachmentsRoot;
     this.ledger = ledger;
@@ -153,8 +196,13 @@ export class Runner {
     try {
       switch (command.type) {
         case 'hello':
+          // Some events are legal only when the host required the capability
+          // too (final outbound, schedule tools and their Actor).
+          this.hostRequired = new Set(Array.isArray(command.requiredCapabilities) ? command.requiredCapabilities : []);
           this.emit({ type: 'hello', requestId: command.requestId, provider: PROVIDER, capabilities: CAPABILITIES });
           return;
+        case 'terminal_input': return await this.terminalInput(command);
+        case 'terminal_resize': return this.terminalResize(command);
         case 'start': return await this.start(command);
         case 'resume': return await this.resume(command);
         case 'turn': return this.turn(command);
@@ -265,8 +313,53 @@ export class Runner {
       return this.remoteGone(command, state, 'workspace_lost', rebuild, '远端工作区已丢失，无法恢复原会话。');
     }
     this.observeBoot(hello.bootId, { force: rebuild });
+    const pending = this.state.providerState.activeTurn;
+    if (pending && rebuild) this.setActiveTurnRecord(null); // rebuild: the old turn was cancelled
+    if (pending && !rebuild) return this.recoverTurn(command, pending);
     this.status = 'ready';
     this.emit({ type: 'ready', requestId: command.requestId, state: this.state });
+  }
+
+  /**
+   * turn_recovery: the provider (or botmux) went away while a turn was
+   * running. The container kept going and its event log holds the rest, so
+   * report the turn as recovered and resume polling after the last event
+   * already forwarded. A turn the container lost (it restarted meanwhile)
+   * comes back from poll as an `instance_restarted` failure; one that never
+   * reached the container as `unknown_turn`.
+   */
+  recoverTurn(command, record) {
+    const recoveredTurn = {
+      turnId: record.turnId,
+      generation: this.state.generation,
+      ...(record.dispatchAttempt !== undefined ? { dispatchAttempt: record.dispatchAttempt } : {}),
+      ...(record.startedAtMs !== undefined ? { startedAtMs: record.startedAtMs } : {}),
+      ...(record.trustedCaller ? { trustedCaller: record.trustedCaller } : {}),
+    };
+    this.status = 'busy';
+    this.screen.writeLine(`↳ 已重新连接，继续接收本轮输出（${record.turnId}）`);
+    this.emit({ type: 'ready', requestId: command.requestId, state: this.state, recoveredTurn });
+    this.trackTurn({ turnId: record.turnId, aborted: false, trustedCaller: record.trustedCaller },
+      turn => this.pollTurn(record.turnId, turn, record.lastSeq ?? 0));
+  }
+
+  /** The running turn as persisted in providerState (botmux stores it durably). */
+  setActiveTurnRecord(record) {
+    const { activeTurn: _previous, ...rest } = this.state.providerState;
+    this.state = { ...this.state, providerState: record ? { ...rest, activeTurn: record } : rest };
+  }
+
+  /** Persist how far the turn's events were forwarded, at a bounded rate. */
+  noteForwarded(turn, seq) {
+    turn.lastSeq = seq;
+    const record = this.state.providerState.activeTurn;
+    if (!record || record.turnId !== turn.turnId) return;
+    turn.unpersisted = (turn.unpersisted ?? 0) + 1;
+    if (turn.unpersisted < RECOVERY_PERSIST_EVENTS && this.now() - (turn.persistedAt ?? 0) < RECOVERY_PERSIST_MS) return;
+    turn.unpersisted = 0;
+    turn.persistedAt = this.now();
+    this.setActiveTurnRecord({ ...record, lastSeq: seq });
+    this.emit({ type: 'lineage_changed', state: this.state });
   }
 
   /**
@@ -303,15 +396,39 @@ export class Runner {
       return;
     }
     this.status = 'busy';
-    const turn = { turnId: command.turnId, aborted: false };
-    this.activeTurn = turn;
+    const trustedCaller = command.trustedCaller ?? {};
     this.emit({ type: 'status', requestId: command.requestId, status: 'busy', state: this.state });
-    turn.done = this.runTurn(command, turn).catch(error => {
-      this.log(`turn ${command.turnId} crashed: ${error?.stack ?? error}`);
-      if (!turn.aborted) this.fail(null, 'provider_error', error?.message, { turnId: command.turnId, status: 'ambiguous' });
+    // Persisted so a restarted provider can pick the turn up (turn_recovery).
+    this.setActiveTurnRecord({
+      turnId: command.turnId,
+      ...(Number.isSafeInteger(command.dispatchAttempt) ? { dispatchAttempt: command.dispatchAttempt } : {}),
+      startedAtMs: this.now(),
+      ...(recoverableCaller(trustedCaller) ? { trustedCaller: recoverableCaller(trustedCaller) } : {}),
+      lastSeq: 0,
+    });
+    this.emit({ type: 'lineage_changed', state: this.state });
+    this.screen.writeLine('');
+    this.screen.writeLine(`› ${oneLine(command.content, 300)}`);
+    this.trackTurn({ turnId: command.turnId, aborted: false, trustedCaller }, turn => this.runTurn(command, turn));
+  }
+
+  /** Run a turn's remote side (`body`) as the provider's one active turn. */
+  trackTurn(turn, body) {
+    this.activeTurn = turn;
+    this.screen.setHint('输入文字后回车：插话给正在进行的这一轮；Ctrl+C / Esc：停止当前这一步');
+    this.renderScreen();
+    turn.done = body(turn).catch(error => {
+      this.log(`turn ${turn.turnId} crashed: ${error?.stack ?? error}`);
+      if (!turn.aborted) this.fail(null, 'provider_error', error?.message, { turnId: turn.turnId, status: 'ambiguous' });
     }).finally(async () => {
       if (this.activeTurn === turn) this.activeTurn = null;
       if (this.status === 'busy') this.status = 'ready';
+      if (this.state?.providerState.activeTurn?.turnId === turn.turnId) {
+        this.setActiveTurnRecord(null);
+        this.emit({ type: 'lineage_changed', state: this.state });
+      }
+      this.screen.setHint('本轮已结束，请在飞书话题里发消息继续');
+      this.renderScreen();
       await this.ledger.update(this.target.runtimeSessionId, { lastActivityAt: new Date().toISOString() })
         .catch(error => this.log(`ledger touch failed: ${error}`));
     });
@@ -359,8 +476,7 @@ export class Runner {
     await this.pollTurn(command.turnId, turn);
   }
 
-  async pollTurn(turnId, turn) {
-    let since = 0;
+  async pollTurn(turnId, turn, since = 0) {
     let failingSince = null;
     for (;;) {
       if (turn.aborted) return;
@@ -386,7 +502,8 @@ export class Runner {
       if (this.observeBoot(body.bootId)) this.emit({ type: 'lineage_changed', state: this.state });
       for (const event of body.events ?? []) {
         since = event.seq;
-        if (this.applyTurnEvent(turnId, event)) return;
+        if (this.applyTurnEvent(turnId, event, turn)) return;
+        this.noteForwarded(turn, since);
       }
       if (body.done) {
         this.fail(null, 'no_terminal_event', 'the turn ended without a final or failure event', { turnId, status: 'ambiguous' });
@@ -397,7 +514,7 @@ export class Runner {
   }
 
   /** Returns true once the turn reached its terminal event. */
-  applyTurnEvent(turnId, event) {
+  applyTurnEvent(turnId, event, turn = {}) {
     if (event.type === 'thread') {
       if (typeof event.threadId === 'string' && event.threadId !== this.state.agentThreadId) {
         this.state = { ...this.state, agentThreadId: event.threadId };
@@ -407,17 +524,28 @@ export class Runner {
     }
     if (event.type === 'final') {
       const usage = this.accumulateUsage(event.usage);
+      const content = String(event.content ?? '');
       this.status = 'ready';
-      this.emit({ type: 'final', turnId, content: String(event.content ?? ''), state: this.state, ...(usage ? { usage } : {}) });
+      // The final event carries the state botmux persists: the turn is over.
+      if (this.state.providerState.activeTurn?.turnId === turnId) this.setActiveTurnRecord(null);
+      this.screen.writeLine(`✔ ${oneLine(content, 2000) || '本轮完成'}`);
+      this.emit({ type: 'final', turnId, content, state: this.state, ...(usage ? { usage } : {}) });
       return true;
     }
     if (event.type === 'failure') {
       const status = ['failed', 'ambiguous', 'cancelled'].includes(event.status) ? event.status : 'failed';
       this.status = 'ready';
+      this.screen.writeLine(`✗ ${status === 'cancelled' ? '已停止' : '失败'}：${oneLine(event.message, 300)}`);
       this.fail(null, event.code, event.message, { turnId, status, retryable: event.retryable === true });
       return true;
     }
     if (event.type === 'outbound' && event.message) {
+      const rejection = this.outboundRejection(event.message, turn);
+      if (rejection) {
+        void this.forwardToolResult({ turnId, operationId: event.operationId, result: rejection });
+        return false;
+      }
+      if (event.message.responseKind === 'final') turn.finalOutbound = true;
       this.emit({
         type: 'outbound_message', operationId: event.operationId, turnId, generation: this.state.generation,
         ...event.message,
@@ -425,15 +553,52 @@ export class Runner {
       return false;
     }
     if (event.type === 'session_tool' && event.request) {
+      const schedule = typeof event.request.tool === 'string' && event.request.tool.startsWith('schedule.');
+      if (schedule && !this.hostRequired.has('session_tool_schedule')) {
+        void this.forwardToolResult({ turnId, operationId: event.operationId, result: {
+          outcome: 'rejected', code: 'schedule_not_enabled',
+          message: 'This bot does not enable schedule tools (remoteRunner.requiredCapabilities).' } });
+        return false;
+      }
+      const controllerOpenId = schedule ? this.scheduleActor(turn.trustedCaller) : undefined;
       this.emit({
         type: 'session_tool', operationId: event.operationId, turnId, generation: this.state.generation,
-        request: event.request,
+        request: event.request, ...(controllerOpenId ? { controllerOpenId } : {}),
       });
       return false;
     }
     const text = progressText(event);
-    if (text) this.emit({ type: 'progress', turnId, content: text });
+    if (text) {
+      this.screen.write(text);
+      this.renderScreen();
+      this.emit({ type: 'progress', turnId, content: text });
+    }
     return false;
+  }
+
+  /** A local answer for an outbound message botmux must not see, if any. */
+  outboundRejection(message, turn) {
+    if (message.responseKind !== 'final') return undefined;
+    if (!this.hostRequired.has('outbound_message_final')) {
+      return { outcome: 'rejected', code: 'final_not_enabled',
+        message: 'This bot does not enable final messages; reply normally instead (no --final).' };
+    }
+    if (turn.finalOutbound) {
+      return { outcome: 'rejected', code: 'final_already_sent', message: 'A final message was already sent this turn.' };
+    }
+    return undefined;
+  }
+
+  /**
+   * session_tool_schedule_actor: a bot-authored turn manages schedules on
+   * behalf of the bot's configured human owner, which botmux attested in this
+   * turn's trustedCaller.botOwner. Never taken from the prompt or the model;
+   * botmux re-checks that the owner may act here.
+   */
+  scheduleActor(caller) {
+    if (!this.hostRequired.has('session_tool_schedule_actor') || caller?.senderType !== 'bot') return undefined;
+    const openId = caller.botOwner?.openId;
+    return typeof openId === 'string' && OPEN_ID_RE.test(openId) ? openId : undefined;
   }
 
   accumulateUsage(turnUsage) {
@@ -450,7 +615,7 @@ export class Runner {
     return {
       generation: this.state.generation,
       snapshot: {
-        context: null,
+        context: contextUsage(turnUsage.context),
         tokens: { in: totals.in, out: totals.out, cacheReadTokens: totals.cacheRead, cacheCreateTokens: totals.cacheCreate },
         turnTokens: { in: turnUsage.in, out: turnUsage.out },
         ...(turnUsage.model ? { model: turnUsage.model } : {}),
@@ -481,6 +646,7 @@ export class Runner {
     const turn = this.activeTurn;
     if (turn) {
       turn.aborted = true;
+      this.setActiveTurnRecord(null);
       await this.client.invoke(this.target, { op: 'cancel_turn', turnId: turn.turnId })
         .catch(error => this.log(`cancel_turn failed: ${error}`));
       this.fail(null, 'cancelled', 'turn cancelled because the session was closed', { turnId: turn.turnId, status: 'cancelled' });
@@ -503,6 +669,86 @@ export class Runner {
     if (this.activeTurn) await this.activeTurn.done;
     this.status = 'detached';
     this.emit({ type: 'status', requestId: command.requestId, status: 'detached', ...(this.state ? { state: this.state } : {}) });
+  }
+
+  // ── terminal: rendered screen, type-ahead and stop ─────────────────────
+  renderScreen() {
+    if (!this.state || this.status === 'closed') return;
+    const wait = this.lastScreenAt + SCREEN_MIN_INTERVAL_MS - this.now();
+    if (wait > 0) {
+      this.screenTimer ??= this.setTimer(() => {
+        this.screenTimer = null;
+        this.renderScreen();
+      }, wait);
+      return;
+    }
+    this.lastScreenAt = this.now();
+    this.screenSequence += 1;
+    this.emit({
+      type: 'terminal_screen', generation: this.state.generation, sequence: this.screenSequence,
+      cols: this.screen.cols, rows: this.screen.rows, snapshot: this.screen.render(),
+    });
+  }
+
+  ackTerminal(command) {
+    this.emit({ type: 'status', requestId: command.requestId, status: this.status, ...(this.state ? { state: this.state } : {}) });
+  }
+
+  terminalResize(command) {
+    const { cols, rows } = command;
+    if (this.state && command.generation === this.state.generation && Number.isSafeInteger(cols)
+        && Number.isSafeInteger(rows) && cols >= 1 && cols <= 1000 && rows >= 1 && rows <= 1000) {
+      this.screen.resize(cols, rows);
+      this.lastScreenAt = 0;
+      this.renderScreen();
+    }
+    this.ackTerminal(command);
+  }
+
+  /**
+   * Keystrokes from botmux's Web terminal. Enter sends the edited line into
+   * the running turn (type-ahead); Ctrl+C / Esc stops the current step. A turn
+   * can only be started from the chat, so input between turns is ignored.
+   */
+  async terminalInput(command) {
+    if (!this.state || command.generation !== this.state.generation || typeof command.data !== 'string') {
+      this.ackTerminal(command);
+      return;
+    }
+    for (const action of parseInput(command.data)) {
+      if (action.type === 'text') this.screen.type(action.text);
+      else if (action.type === 'backspace') this.screen.backspace();
+      else if (action.type === 'submit') await this.submitTypeAhead();
+      else if (action.type === 'stop') await this.stopCurrentStep();
+    }
+    this.renderScreen();
+    this.ackTerminal(command);
+  }
+
+  async submitTypeAhead() {
+    const text = this.screen.takeInput().trim();
+    if (!text) return;
+    const turn = this.activeTurn;
+    if (!turn || turn.aborted || this.tombstone) {
+      this.screen.writeLine('↳ 当前没有进行中的一轮，请在飞书话题里发消息');
+      return;
+    }
+    try {
+      await this.client.invoke(this.target, { op: 'inject_input', turnId: turn.turnId, text });
+    } catch (error) {
+      this.screen.writeLine(`✗ 插话没有送达：${oneLine(error?.message ?? error, 200)}`);
+    }
+  }
+
+  async stopCurrentStep() {
+    const turn = this.activeTurn;
+    if (!turn || turn.aborted || this.tombstone) return;
+    try {
+      const body = await this.client.invoke(this.target, { op: 'interrupt_turn', turnId: turn.turnId });
+      this.screen.writeLine(body?.interrupted ? '↳ 正在停止当前这一步…' : '↳ 这一轮已经在结束，无法停止');
+    } catch (error) {
+      this.screen.writeLine(`✗ 停止失败：${oneLine(error?.message ?? error, 200)}`);
+    }
   }
 
   reattach(command) {

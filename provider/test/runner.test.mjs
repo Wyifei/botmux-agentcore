@@ -69,6 +69,11 @@ class FakeAgentCore {
       case 'poll': {
         const turn = s.turns.get(payload.turnId);
         if (!turn) throw new ContainerOpError('unknown_turn', 'no such turn');
+        // `hold` keeps the turn running (no events) until the test clears it.
+        if (this.hold) {
+          await new Promise(r => setTimeout(r, 1));
+          return ok({ events: [], done: false });
+        }
         // Deliver two events per poll to exercise paging.
         const events = turn.events.filter(e => e.seq > payload.sinceSeq).slice(0, 2);
         turn.delivered = Math.max(turn.delivered, ...events.map(e => e.seq), 0);
@@ -77,6 +82,11 @@ class FakeAgentCore {
       case 'tool_result': {
         this.toolResults = [...(this.toolResults ?? []), payload];
         return ok({ resolved: true });
+      }
+      case 'inject_input':
+      case 'interrupt_turn': {
+        this.steering = [...(this.steering ?? []), payload];
+        return ok(payload.op === 'inject_input' ? { injected: true } : { interrupted: true });
       }
       case 'cancel_turn': {
         const turn = s.turns.get(payload.turnId);
@@ -103,8 +113,11 @@ function harness({ fake = new FakeAgentCore(), ledgerDir, attachmentsRoot = '/no
   const events = [];
   const ledger = new Ledger(ledgerDir ?? mkdtempSync(join(tmpdir(), 'ledger-')));
   let durable;
+  let clock = 0;
   const runner = new Runner({
     client: fake, ledger, config: CONFIG, sleep: async () => {}, attachmentsRoot,
+    // Each reading is a second later, so screen redraws are never throttled.
+    now: () => (clock += 1000),
     emit: event => {
       // Every line must parse under botmux's real protocol parser…
       const line = JSON.stringify(event);
@@ -357,8 +370,8 @@ test('an instance replaced mid-turn advances the generation before the terminal 
   };
   await h.cmd('turn', { turnId: 'turn-1', content: 'hi' });
   await h.settle();
-  const lineage = h.of('lineage_changed').at(-1);
-  assert.equal(lineage.state.generation, 2);
+  const lineage = h.of('lineage_changed').find(e => e.state.generation === 2);
+  assert.ok(lineage);
   const failure = h.of('failure').at(-1);
   assert.equal(failure.code, 'instance_restarted');
   assert.equal(failure.status, 'ambiguous');
@@ -459,4 +472,196 @@ test('shim requests become protocol events and botmux results flow back to the c
     result: { outcome: 'completed', exitCode: 0, stdout: 'x', stderr: '' } });
   assert.deepEqual(h.fake.toolResults.map(r => [r.operationId, r.result.outcome]),
     [['outbound-1', 'delivered'], ['session_tool-1', 'completed']]);
+});
+
+// ── TODO-1 context usage ──────────────────────────────────────────────────
+test('the CLI context usage is reported as usage.context, never estimated', async () => {
+  const h = harness();
+  await h.cmd('start', { sessionId: 'sess-1', cwd: '/tmp' });
+  h.fake.script = [{ type: 'final', content: 'a', usage: { in: 5, out: 1, context: { usedTokens: 62000, windowTokens: 200000, percentUsed: 31 } } }];
+  await h.cmd('turn', { turnId: 'turn-1', content: 'hi' });
+  await h.settle();
+  h.fake.script = [{ type: 'final', content: 'b', usage: { in: 5, out: 1 } }];
+  await h.cmd('turn', { turnId: 'turn-2', content: 'hi' });
+  await h.settle();
+  const [first, second] = h.of('final');
+  assert.deepEqual(first.usage.snapshot.context, { usedTokens: 62000, windowTokens: 200000, percentUsed: 31 });
+  assert.equal(second.usage.snapshot.context, null);
+});
+
+// ── TODO-2 turn_recovery ──────────────────────────────────────────────────
+const HUMAN = { requestUserOpenId: 'ou_human', requestUserUnionId: 'on_human', requestLarkAppId: 'cli_app', senderType: 'user' };
+
+test('a running turn is persisted in providerState and cleared by its final', async () => {
+  const h = harness();
+  await h.cmd('start', { sessionId: 'sess-1', cwd: '/tmp' });
+  await h.cmd('turn', { turnId: 'turn-1', content: 'hi', dispatchAttempt: 2, trustedCaller: HUMAN });
+  await h.settle();
+  const persisted = h.of('lineage_changed').find(e => e.state.providerState.activeTurn)?.state.providerState.activeTurn;
+  assert.equal(persisted.turnId, 'turn-1');
+  assert.equal(persisted.dispatchAttempt, 2);
+  assert.deepEqual(persisted.trustedCaller, { requestUserOpenId: 'ou_human', requestLarkAppId: 'cli_app', senderType: 'user' });
+  assert.equal(h.of('final')[0].state.providerState.activeTurn, undefined);
+});
+
+async function interruptedRun({ reboot = false, lastSeq = 2, turnId = 'turn-1' } = {}) {
+  // A provider that died mid-turn: botmux kept the state it last persisted.
+  const first = harness();
+  await first.cmd('start', { sessionId: 'sess-1', cwd: '/tmp' });
+  first.fake.hold = true;
+  await first.cmd('turn', { turnId: 'turn-1', content: 'hi', trustedCaller: HUMAN });
+  await new Promise(r => setTimeout(r, 5));
+  const state = structuredClone(first.of('lineage_changed').at(-1).state);
+  state.providerState.activeTurn.lastSeq = lastSeq;
+  state.providerState.activeTurn.turnId = turnId;
+  first.runner.activeTurn.aborted = true;
+  first.fake.hold = false;
+  if (reboot) first.fake.session(state.providerState.runtimeSessionId).bootId = 'boot-after-restart';
+  const h = harness({ fake: first.fake, ledgerDir: undefined });
+  await h.runner.ledger.update(state.providerState.runtimeSessionId, { status: 'active' });
+  await h.cmd('resume', { sessionId: 'sess-1', cwd: '/tmp', state, resumeMode: 'reattach' });
+  await h.settle();
+  return h;
+}
+
+test('resume recovers the running turn and forwards only events not yet forwarded', async () => {
+  const h = await interruptedRun();
+  const ready = h.of('ready')[0];
+  assert.deepEqual(ready.recoveredTurn, { turnId: 'turn-1', generation: 1, startedAtMs: ready.recoveredTurn.startedAtMs,
+    trustedCaller: { requestUserOpenId: 'ou_human', requestLarkAppId: 'cli_app', senderType: 'user' } });
+  const progress = h.of('progress').map(e => e.content).join('');
+  assert.ok(!progress.includes('working'), 'seq 1-2 were already forwarded before the crash');
+  assert.match(progress, /⏺ Bash/);
+  assert.equal(h.of('final')[0].turnId, 'turn-1');
+  assert.equal(h.of('final')[0].state.providerState.activeTurn, undefined);
+});
+
+test('a turn recovered after a container restart reports the new generation', async () => {
+  const h = await interruptedRun({ reboot: true });
+  const ready = h.of('ready')[0];
+  assert.equal(ready.state.generation, 2);
+  assert.equal(ready.recoveredTurn.generation, 2);
+});
+
+test('a recovered turn the container never saw ends as an ambiguous failure', async () => {
+  const h = await interruptedRun({ turnId: 'turn-lost' });
+  const failure = h.of('failure').at(-1);
+  assert.equal(failure.turnId, 'turn-lost');
+  assert.equal(failure.status, 'ambiguous');
+  assert.equal(h.of('lineage_changed').at(-1).state.providerState.activeTurn, undefined);
+});
+
+// ── TODO-3 screen, type-ahead, stop ───────────────────────────────────────
+async function heldTurn() {
+  const h = harness();
+  await h.cmd('start', { sessionId: 'sess-1', cwd: '/tmp' });
+  h.fake.hold = true;
+  await h.cmd('turn', { turnId: 'turn-1', content: '修一下登录页', trustedCaller: HUMAN });
+  return h;
+}
+
+test('the screen is a full viewport with a monotonic sequence and follows resize', async () => {
+  const h = await heldTurn();
+  const generation = h.of('ready')[0].state.generation;
+  await h.cmd('terminal_resize', { generation, cols: 60, rows: 12 });
+  const screens = h.of('terminal_screen');
+  assert.ok(screens.length >= 2);
+  for (let i = 1; i < screens.length; i += 1) assert.ok(screens[i].sequence > screens[i - 1].sequence);
+  const last = screens.at(-1);
+  assert.equal(last.cols, 60);
+  assert.equal(last.snapshot.split('\n').length, 12);
+  assert.match(last.snapshot, /修一下登录页/);
+  assert.equal(h.of('status').at(-1).requestId.startsWith('terminal_resize'), true);
+  h.fake.hold = false;
+  await h.settle();
+});
+
+test('Enter sends the edited line into the running turn; Ctrl+C stops the current step', async () => {
+  const h = await heldTurn();
+  const generation = 1;
+  await h.cmd('terminal_input', { generation, data: '也改下注册页x\x7f\r' });
+  await h.cmd('terminal_input', { generation, data: '\x1b[A' }); // arrow key: ignored
+  await h.cmd('terminal_input', { generation, data: '\x03' });
+  await h.cmd('terminal_input', { generation: 7, data: 'stale\r' }); // another generation: dropped
+  assert.deepEqual(h.fake.steering.map(p => [p.op, p.text]), [['inject_input', '也改下注册页'], ['interrupt_turn', undefined]]);
+  assert.equal(h.of('status').filter(e => e.requestId.startsWith('terminal_input')).length, 4);
+  h.fake.hold = false;
+  await h.settle();
+  await h.cmd('terminal_input', { generation, data: 'after\r' });
+  assert.equal(h.fake.steering.length, 2, 'no turn is running: input is not sent');
+  assert.match(h.of('terminal_screen').at(-1).snapshot, /没有进行中的一轮/);
+});
+
+// ── TODO-4 schedule Actor, TODO-5 final outbound ──────────────────────────
+const OWNER = { openId: 'ou_owner', unionId: 'on_owner', email: 'owner@example.com', source: 'bot_config' };
+
+async function shimTurn(required, trustedCaller, script) {
+  const h = harness();
+  await h.cmd('hello', { sessionId: 'sess-1', requiredCapabilities: required });
+  await h.cmd('start', { sessionId: 'sess-1', cwd: '/tmp' });
+  h.fake.script = [...script, { type: 'final', content: 'done' }];
+  await h.cmd('turn', { turnId: 'turn-1', content: 'hi', trustedCaller });
+  await h.settle();
+  await new Promise(r => setTimeout(r, 5));
+  return h;
+}
+
+const SCHEDULE_ADD = { type: 'session_tool', operationId: 'st-1', request: { tool: 'schedule.add', schedule: '0 9 * * *', prompt: 'x' } };
+const BOT_TURN = { requestUserOpenId: 'ou_bot', requestLarkAppId: 'cli_app', senderType: 'bot', botOwner: OWNER };
+
+test('a bot-authored schedule mutation acts for the attested bot owner', async () => {
+  const h = await shimTurn(['session_tool', 'session_tool_schedule', 'session_tool_schedule_actor'], BOT_TURN, [SCHEDULE_ADD]);
+  assert.equal(h.of('session_tool')[0].controllerOpenId, 'ou_owner');
+});
+
+test('no Actor for a human turn, or when the bot does not require the capability', async () => {
+  const human = await shimTurn(['session_tool', 'session_tool_schedule', 'session_tool_schedule_actor'], HUMAN, [SCHEDULE_ADD]);
+  assert.equal(human.of('session_tool')[0].controllerOpenId, undefined);
+  const notRequired = await shimTurn(['session_tool', 'session_tool_schedule'], BOT_TURN, [SCHEDULE_ADD]);
+  assert.equal(notRequired.of('session_tool')[0].controllerOpenId, undefined);
+});
+
+test('schedule tools the host did not enable are answered locally', async () => {
+  const h = await shimTurn(['session_tool'], HUMAN, [SCHEDULE_ADD]);
+  assert.equal(h.of('session_tool').length, 0);
+  assert.equal(h.fake.toolResults[0].result.code, 'schedule_not_enabled');
+});
+
+const FINAL_MSG = id => ({ type: 'outbound', operationId: id, message: { content: '结论', responseKind: 'final', mention: 'none' } });
+
+test('a final message goes out once when the bot enables outbound_message_final', async () => {
+  const h = await shimTurn(['outbound_message', 'outbound_message_final'], HUMAN, [FINAL_MSG('o-1'), FINAL_MSG('o-2')]);
+  assert.deepEqual(h.of('outbound_message').map(e => [e.operationId, e.responseKind]), [['o-1', 'final']]);
+  assert.equal(h.fake.toolResults[0].operationId, 'o-2');
+  assert.equal(h.fake.toolResults[0].result.code, 'final_already_sent');
+  assert.equal(h.of('final')[0].content, 'done', 'the protocol final still settles the turn');
+});
+
+test('a final message is refused locally when the bot does not enable it', async () => {
+  const h = await shimTurn(['outbound_message'], HUMAN, [FINAL_MSG('o-1')]);
+  assert.equal(h.of('outbound_message').length, 0);
+  assert.equal(h.fake.toolResults[0].result.code, 'final_not_enabled');
+});
+
+test('screen redraws are throttled and the latest content is always drawn', async () => {
+  let now = 10_000;
+  const timers = [];
+  const events = [];
+  const runner = new Runner({
+    client: new FakeAgentCore(), ledger: { update: async () => {}, get: async () => undefined }, config: CONFIG,
+    emit: e => events.push(e), now: () => now, setTimer: (fn, ms) => timers.push({ fn, ms }),
+  });
+  runner.state = { version: 1, provider: 'agentcore', generation: 1, remoteSessionId: 'x/g1', providerState: {} };
+  runner.status = 'ready';
+  runner.screen.writeLine('one');
+  runner.renderScreen();
+  runner.screen.writeLine('two');
+  runner.renderScreen();
+  runner.renderScreen();
+  assert.equal(events.length, 1, 'the second redraw within 500 ms is deferred');
+  assert.equal(timers.length, 1, 'one deferred redraw, however many requests');
+  now = 10_600;
+  timers[0].fn();
+  assert.equal(events.length, 2);
+  assert.match(events[1].snapshot, /two/);
 });

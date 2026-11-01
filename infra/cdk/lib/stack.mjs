@@ -1,16 +1,17 @@
 // botmux × AgentCore: everything the Claude Code remote runner needs.
 //
 //   network     VPC (2 AZ), 1 NAT, S3 gateway endpoint, egress-only SG
-//   image       Claude Code container, built and pushed by CDK (arm64)
+//   image       Claude Code container, built (arm64) by CodeBuild at deploy time
 //   compute     capacity provider (Instances) + runtime
-//   telemetry   KMS-encrypted log groups for the CLI's native telemetry
-//   evaluation  online evaluation config over the runtime's spans
+//   telemetry   KMS-encrypted log group for the CLI's native metrics (EMF)
 //   lifecycle   DynamoDB reclaim ledger + scheduled reaper Lambda
 //   access      managed policy / role for the botmux host (provider)
+//   host        optional EC2 instance that runs botmux + the provider (SSM only)
 //
 // The capacity provider's compute configuration is create-only: changing it
 // REPLACES the capacity provider, which deletes all of its sessions and their
 // volumes. Treat those context values as fixed for a deployment.
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import {
   ArnFormat, CfnOutput, Duration, RemovalPolicy, Stack, Tags,
@@ -19,15 +20,20 @@ import {
   aws_cloudwatch as cloudwatch,
   aws_dynamodb as dynamodb,
   aws_ec2 as ec2,
-  aws_ecr_assets as ecrAssets,
+  aws_s3_assets as s3Assets,
   aws_events as events,
   aws_events_targets as targets,
   aws_iam as iam,
   aws_kms as kms,
   aws_lambda as lambda,
   aws_logs as logs,
+  aws_s3 as s3,
+  aws_s3_deployment as s3deploy,
   custom_resources as cr,
 } from 'aws-cdk-lib';
+
+// @aws/agentcore-cdk only exports a CommonJS entry.
+const { ContainerBuildProject, ContainerImageBuilder, ContainerRepository } = createRequire(import.meta.url)('@aws/agentcore-cdk');
 
 const REPO_ROOT = fileURLToPath(new URL('../../../', import.meta.url));
 
@@ -56,16 +62,28 @@ export class BotmuxAgentCoreStack extends Stack {
     const privateSubnets = vpc.selectSubnets({ subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS }).subnetIds;
 
     // ── image ────────────────────────────────────────────────────────────
-    const image = new ecrAssets.DockerImageAsset(this, 'ClaudeCodeImage', {
-      directory: `${REPO_ROOT}containers`,
-      file: 'claude-code/Dockerfile',
-      platform: ecrAssets.Platform.LINUX_ARM64,
+    // Only the build context goes up (S3); CodeBuild builds and pushes the
+    // image, so deploys do not depend on the deploying machine's Docker or
+    // network. The image tag is the context's hash: a code change rolls the
+    // runtime. The build Lambda waits at most 14 minutes for CodeBuild.
+    const imageSource = new s3Assets.Asset(this, 'ClaudeCodeImageSource', {
+      path: `${REPO_ROOT}containers`,
       exclude: ['tests', '**/__pycache__', '**/.pytest_cache'],
+    });
+    const imageRepo = new ContainerRepository(this, 'ClaudeCodeImageRepo', { projectName: 'botmux', name: 'claude-code' });
+    const imageBuildProject = ContainerBuildProject.getOrCreate(this);
+    imageBuildProject.grantPushTo(imageRepo.repository);
+    imageSource.grantRead(imageBuildProject.role);
+    const image = new ContainerImageBuilder(this, 'ClaudeCodeImage', {
+      buildProject: imageBuildProject,
+      sourceAsset: { asset: imageSource },
+      repository: imageRepo,
+      dockerfile: 'claude-code/Dockerfile',
     });
 
     // ── telemetry ────────────────────────────────────────────────────────
     const logKey = new kms.Key(this, 'LogKey', {
-      description: 'botmux agentcore: CLI telemetry log groups',
+      description: 'botmux agentcore: CLI metrics and runtime log groups',
       enableKeyRotation: true,
       removalPolicy: RemovalPolicy.RETAIN,
     });
@@ -83,10 +101,6 @@ export class BotmuxAgentCoreStack extends Stack {
       },
     }));
     const retention = c.logRetentionDays;
-    const telemetryLogGroup = new logs.LogGroup(this, 'CliTelemetryLogs', {
-      logGroupName: '/botmux-agentcore/claude-code/telemetry',
-      encryptionKey: logKey, retention, removalPolicy: RemovalPolicy.DESTROY,
-    });
     const metricsLogGroup = new logs.LogGroup(this, 'CliMetricsLogs', {
       logGroupName: '/botmux-agentcore/claude-code/emf',
       encryptionKey: logKey, retention, removalPolicy: RemovalPolicy.DESTROY,
@@ -124,14 +138,14 @@ export class BotmuxAgentCoreStack extends Stack {
       }),
       description: 'botmux Claude Code runtime execution role',
     });
-    image.repository.grantPull(executionRole);
+    imageRepo.repository.grantPull(executionRole);
+    imageRepo.encryptionKey.grantDecrypt(executionRole);
     executionRole.addToPolicy(new iam.PolicyStatement({ actions: ['ecr:GetAuthorizationToken'], resources: ['*'] }));
     executionRole.addToPolicy(new iam.PolicyStatement({
       sid: 'RuntimeLogs',
       actions: ['logs:CreateLogGroup', 'logs:CreateLogStream', 'logs:PutLogEvents', 'logs:DescribeLogStreams'],
       resources: [runtimeLogGroups, `${runtimeLogGroups}:log-stream:*`],
     }));
-    telemetryLogGroup.grantWrite(executionRole);
     metricsLogGroup.grantWrite(executionRole);
     executionRole.addToPolicy(new iam.PolicyStatement({
       sid: 'LogsDescribeAndSpanDestination',
@@ -298,14 +312,13 @@ export class BotmuxAgentCoreStack extends Stack {
       agentRuntimeName: RUNTIME_NAME,
       description: 'botmux remote runner: Claude Code via the Claude Agent SDK',
       roleArn: executionRole.roleArn,
-      agentRuntimeArtifact: { containerConfiguration: { containerUri: image.imageUri } },
+      agentRuntimeArtifact: { containerConfiguration: { containerUri: image.containerUri } },
       capacityProviderConfiguration: { capacityProviderArn: capacityProvider.attrArn },
       lifecycleConfiguration: { idleRuntimeSessionTimeout: c.sessionIdleSeconds, maxLifetime: 1209600 },
       filesystemConfigurations: [{ capacityProviderVolume: { volumeName: 'workspace', mountPath: '/mnt/workspace' } }],
       environmentVariables: {
         UNIFIED_TRACES_DESTINATION_ENABLED: 'true',
         BOTMUX_CLAUDE_MODEL: c.model,
-        BOTMUX_TELEMETRY_LOG_GROUP: telemetryLogGroup.logGroupName,
         BOTMUX_METRICS_LOG_GROUP: metricsLogGroup.logGroupName,
         BOTMUX_GATEWAY_URL: gateway.attrGatewayUrl,
         BOTMUX_REGISTRY_ID: registry.attrRegistryId,
@@ -353,55 +366,6 @@ export class BotmuxAgentCoreStack extends Stack {
       installLatestAwsSdk: false,
     });
     runtimeLogKey.node.addDependency(ensureRuntimeLogGroup);
-
-    // ── evaluation ───────────────────────────────────────────────────────
-    const evalRole = new iam.Role(this, 'EvaluationRole', {
-      assumedBy: agentcorePrincipal({
-        StringEquals: { 'aws:SourceAccount': this.account, 'aws:ResourceAccount': this.account },
-        ArnLike: {
-          'aws:SourceArn': [
-            `arn:aws:bedrock-agentcore:${this.region}:${this.account}:evaluator/*`,
-            `arn:aws:bedrock-agentcore:${this.region}:${this.account}:online-evaluation-config/*`,
-          ],
-        },
-      }),
-      description: 'AgentCore Evaluations: read botmux runtime spans, write results',
-    });
-    evalRole.addToPolicy(new iam.PolicyStatement({
-      actions: ['logs:DescribeLogGroups', 'logs:GetQueryResults', 'logs:StartQuery'], resources: ['*'],
-    }));
-    evalRole.addToPolicy(new iam.PolicyStatement({
-      actions: ['logs:CreateLogGroup', 'logs:CreateLogStream', 'logs:PutLogEvents'],
-      resources: [`arn:aws:logs:${this.region}:${this.account}:log-group:/aws/bedrock-agentcore/evaluations/*`],
-    }));
-    evalRole.addToPolicy(new iam.PolicyStatement({
-      actions: ['logs:DescribeIndexPolicies', 'logs:PutIndexPolicy'],
-      resources: [
-        `arn:aws:logs:${this.region}:${this.account}:log-group:aws/spans`,
-        `arn:aws:logs:${this.region}:${this.account}:log-group:aws/spans:*`,
-        runtimeLogGroups, `${runtimeLogGroups}:*`,
-      ],
-    }));
-    evalRole.addToPolicy(new iam.PolicyStatement({
-      actions: ['bedrock:InvokeModel', 'bedrock:InvokeModelWithResponseStream'],
-      resources: [`arn:aws:bedrock:${this.region}::foundation-model/*`, `arn:aws:bedrock:${this.region}:${this.account}:inference-profile/*`],
-    }));
-    const onlineEval = new agentcore.CfnOnlineEvaluationConfig(this, 'OnlineEvaluation', {
-      onlineEvaluationConfigName: `${RUNTIME_NAME}_eval`,
-      description: 'Continuous evaluation of botmux Claude Code turns',
-      evaluationExecutionRoleArn: evalRole.roleArn,
-      dataSourceConfig: {
-        cloudWatchLogs: {
-          logGroupNames: [runtimeLogGroupName],
-          serviceNames: [`${RUNTIME_NAME}.DEFAULT`],
-        },
-      },
-      evaluators: ['Builtin.Helpfulness', 'Builtin.GoalSuccessRate', 'Builtin.ToolSelectionAccuracy'].map(evaluatorId => ({ evaluatorId })),
-      rule: { samplingConfig: { samplingPercentage: c.evalSamplingPercent }, sessionConfig: { sessionTimeoutMinutes: 30 } },
-      executionStatus: 'ENABLED',
-    });
-    onlineEval.node.addDependency(evalRole);
-    onlineEval.node.addDependency(runtime, ensureRuntimeLogGroup);
 
     // ── lifecycle: ledger + reaper ───────────────────────────────────────
     const ledger = new dynamodb.Table(this, 'Ledger', {
@@ -483,6 +447,133 @@ export class BotmuxAgentCoreStack extends Stack {
     new CfnOutput(this, 'ProviderRoleArn', { value: providerRole.roleArn });
     new CfnOutput(this, 'GatewayUrl', { value: gateway.attrGatewayUrl });
     new CfnOutput(this, 'RegistryId', { value: registry.attrRegistryId });
-    new CfnOutput(this, 'OnlineEvaluationConfigId', { value: onlineEval.attrOnlineEvaluationConfigId });
+
+    if (c.hostEnabled) this.botmuxHost({ vpc, c, providerPolicy, runtimeArn, capacityProvider, ledger });
+  }
+
+  /**
+   * An EC2 instance that runs botmux and the provider, so the whole chain is
+   * Lark ⇄ botmux (EC2) ⇄ provider ⇄ AgentCore.
+   *
+   * - Private subnet, no public IP, no inbound rules: botmux reaches Lark over
+   *   an outbound long connection; people reach the host with SSM Session
+   *   Manager (shell, and port forwarding for the dashboard / Web terminal).
+   * - The instance role carries the provider policy, so no AWS keys live on it.
+   * - The provider is published to the transfer bucket (provider/) and
+   *   installed by user data; /opt/botmux-agentcore/update-provider.sh pulls a
+   *   newer one after a deploy. uploads/ is for files people bring over.
+   * - The host keeps botmux's state (bots.json, sessions) on its root volume,
+   *   so it must never be replaced by accident: the AMI is pinned in
+   *   cdk.context.json and API termination is disabled.
+   */
+  botmuxHost({ vpc, c, providerPolicy, runtimeArn, capacityProvider, ledger }) {
+    const transfer = new s3.Bucket(this, 'HostTransferBucket', {
+      blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+      encryption: s3.BucketEncryption.S3_MANAGED,
+      enforceSSL: true,
+      lifecycleRules: [{ prefix: 'uploads/', expiration: Duration.days(7) }],
+      removalPolicy: RemovalPolicy.DESTROY,
+      autoDeleteObjects: true,
+    });
+    const providerCode = new s3deploy.BucketDeployment(this, 'HostProviderCode', {
+      sources: [s3deploy.Source.asset(`${REPO_ROOT}provider`, { exclude: ['node_modules', 'test'] })],
+      destinationBucket: transfer,
+      destinationKeyPrefix: 'provider/',
+    });
+
+    const role = new iam.Role(this, 'HostRole', {
+      assumedBy: new iam.ServicePrincipal('ec2.amazonaws.com'),
+      description: 'botmux host: SSM access, run the AgentCore provider',
+      managedPolicies: [iam.ManagedPolicy.fromAwsManagedPolicyName('AmazonSSMManagedInstanceCore'), providerPolicy],
+    });
+    transfer.grantRead(role);
+
+    const sg = new ec2.SecurityGroup(this, 'HostSg', {
+      vpc, allowAllOutbound: true, description: 'botmux host: egress only (Lark long connection, AgentCore)',
+    });
+
+    const home = '/home/ec2-user';
+    const opt = '/opt/botmux-agentcore';
+    const node = 'v22.12.0';
+    const nodeSha256 = '8cfd5a8b9afae5a2e0bd86b0148ca31d2589c0ea669c2d0b11c132e35d90ed68';
+    const bucket = transfer.bucketName;
+    const remoteRunnerBot = JSON.stringify({
+      cliId: 'remote-runner',
+      backendType: 'remote-runner',
+      displayName: 'Claude Code (AgentCore)',
+      cliPathOverride: `${opt}/provider/bin/botmux-agentcore-runner.mjs`,
+      remoteRunner: {
+        expectedProvider: 'agentcore',
+        handshakeTimeoutMs: 300000,
+        requiredCapabilities: [
+          'start', 'resume', 'turn', 'cancel', 'detach', 'reattach', 'status',
+          'outbound_message', 'outbound_message_explicit_mention', 'outbound_message_final',
+          'session_tool', 'session_tool_schedule', 'session_tool_schedule_actor', 'turn_recovery',
+        ],
+      },
+      env: {
+        AGENTCORE_RUNTIME_ARN: runtimeArn,
+        AGENTCORE_CAPACITY_PROVIDER_ID: capacityProvider.attrCapacityProviderId,
+        AGENTCORE_LEDGER_TABLE: ledger.tableName,
+        AWS_REGION: this.region,
+      },
+    }, null, 2);
+    const userData = ec2.UserData.forLinux();
+    userData.addCommands(
+      'set -euxo pipefail',
+      'dnf install -y git tar xz jq',
+      // Node for the provider, pinned and checksummed (botmux itself bundles its runtime).
+      `curl -fsSL -o /tmp/node.tar.xz https://nodejs.org/dist/${node}/node-${node}-linux-arm64.tar.xz`,
+      `echo "${nodeSha256}  /tmp/node.tar.xz" | sha256sum -c -`,
+      'tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 && rm /tmp/node.tar.xz',
+      `install -d -o ec2-user -g ec2-user ${opt}`,
+      `cat > ${opt}/update-provider.sh <<'SCRIPT'`,
+      '#!/bin/bash',
+      '# Pull the provider published by the latest cdk deploy and install its dependencies.',
+      'set -euo pipefail',
+      'export PATH=/usr/local/bin:$PATH',
+      `aws s3 sync --region ${this.region} --delete s3://${bucket}/provider/ ${opt}/provider/ --exclude 'node_modules/*'`,
+      `cd ${opt}/provider && npm ci --omit=dev --no-audit --no-fund`,
+      'SCRIPT',
+      `chmod 755 ${opt}/update-provider.sh && chown ec2-user:ec2-user ${opt}/update-provider.sh`,
+      `sudo -u ec2-user ${opt}/update-provider.sh`,
+      // The remote-runner bot entry to merge into ~/.botmux/bots.json after `botmux setup`.
+      `cat > ${opt}/bots.agentcore.json <<'JSON'`,
+      remoteRunnerBot,
+      'JSON',
+      `chown ec2-user:ec2-user ${opt}/bots.agentcore.json`,
+      `cat > ${opt}/env <<'ENV'`,
+      `TRANSFER_BUCKET=${bucket}`,
+      `AWS_REGION=${this.region}`,
+      'ENV',
+      // botmux: the official single-binary installer, as ec2-user.
+      `sudo -u ec2-user -i bash -c 'curl -fsSL https://raw.githubusercontent.com/deepcoldy/botmux/master/install.sh | ${c.botmuxVersion ? `BOTMUX_VERSION=${c.botmuxVersion} ` : ''}sh'`,
+      // User services (botmux autostart) keep running without a login session.
+      'loginctl enable-linger ec2-user',
+      `echo 'export AWS_REGION=${this.region}' >> ${home}/.bashrc`,
+    );
+
+    const instance = new ec2.Instance(this, 'BotmuxHost', {
+      vpc,
+      vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
+      instanceType: new ec2.InstanceType(c.hostInstanceType),
+      // Pinned (cdk.context.json): a newer AMI must not replace the host.
+      machineImage: ec2.MachineImage.latestAmazonLinux2023({ cpuType: ec2.AmazonLinuxCpuType.ARM_64, cachedInContext: true }),
+      role,
+      securityGroup: sg,
+      userData,
+      requireImdsv2: true,
+      disableApiTermination: true,
+      blockDevices: [{ deviceName: '/dev/xvda', volume: ec2.BlockDeviceVolume.ebs(c.hostVolumeGiB, { volumeType: ec2.EbsDeviceVolumeType.GP3, encrypted: true }) }],
+    });
+    Tags.of(instance).add('Name', 'botmux-host');
+    // User data installs the provider from the bucket on first boot.
+    instance.node.addDependency(providerCode);
+
+    new CfnOutput(this, 'BotmuxHostInstanceId', { value: instance.instanceId });
+    new CfnOutput(this, 'HostTransferBucketName', { value: bucket });
+    new CfnOutput(this, 'BotmuxHostConnect', {
+      value: `aws ssm start-session --region ${this.region} --target ${instance.instanceId}`,
+    });
   }
 }

@@ -217,3 +217,65 @@ def test_git_credential_uses_the_latest_invocation_token_and_the_read_only_provi
     assert other["code"] == "unsupported_host"
     assert ok == {"outcome": "completed", "username": "x-access-token", "password": "ro-token"}
     assert asked == ["botmux-github-readonly"]
+
+
+class SteerableDriver(FakeDriver):
+    """A driver that, like ClaudeDriver, accepts type-ahead and a clean interrupt."""
+
+    def __init__(self):
+        super().__init__()
+        self.gate = asyncio.Event()
+        self.injected = []
+        self.interrupted = False
+
+    async def run(self, req, emit):
+        await self.gate.wait()
+        if self.interrupted:
+            emit({"type": "failure", "code": "interrupted", "message": "x", "status": "cancelled", "retryable": False})
+        else:
+            emit({"type": "final", "content": " + ".join(["hi", *self.injected])})
+
+    async def inject(self, turn_id, text):
+        self.injected.append(text)
+        return True
+
+    async def interrupt(self, turn_id):
+        self.interrupted = True
+        self.gate.set()
+        return True
+
+
+def test_inject_input_reaches_the_running_turn_and_shows_on_the_card(tmp_path):
+    async def main():
+        driver = SteerableDriver()
+        svc = Service(tmp_path, driver)
+        await svc.handle({"op": "hello", "botmuxSessionId": "s1"})
+        idle = await svc.handle({"op": "inject_input", "turnId": "turn-1", "text": "x"})
+        await svc.handle({"op": "start_turn", "turnId": "turn-1", "prompt": "hi"})
+        await asyncio.sleep(0.01)
+        ok = await svc.handle({"op": "inject_input", "turnId": "turn-1", "text": "also X"})
+        empty = await svc.handle({"op": "inject_input", "turnId": "turn-1", "text": "  "})
+        driver.gate.set()
+        return idle, ok, empty, await drain(svc, "turn-1")
+
+    idle, ok, empty, events = run(main())
+    assert idle["error"]["code"] == "not_accepting_input"
+    assert ok["injected"] is True and empty["error"]["code"] == "bad_request"
+    assert {"type": "progress", "text": "↳ 用户插话：also X"} in [{k: e[k] for k in ("type", "text")} for e in events if e["type"] == "progress"]
+    assert events[-1]["content"] == "hi + also X"
+
+
+def test_interrupt_and_cancel_stop_the_turn_cleanly(tmp_path):
+    async def main():
+        driver = SteerableDriver()
+        svc = Service(tmp_path, driver)
+        await svc.handle({"op": "hello", "botmuxSessionId": "s1"})
+        await svc.handle({"op": "start_turn", "turnId": "turn-1", "prompt": "hi"})
+        await asyncio.sleep(0.01)
+        r = await svc.handle({"op": "cancel_turn", "turnId": "turn-1"})
+        return r, await drain(svc, "turn-1")
+
+    r, events = run(main())
+    assert r["cancelled"] is True
+    # The driver's own cancelled failure, not a task cancellation.
+    assert events[-1]["code"] == "interrupted" and events[-1]["status"] == "cancelled"

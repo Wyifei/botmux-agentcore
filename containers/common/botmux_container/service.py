@@ -1,6 +1,7 @@
 """The `/invocations` op dispatcher shared by every agent container.
 
-Ops (see docs/container-api.md): hello, start_turn, poll, cancel_turn, status.
+Ops (see docs/container-api.md): hello, start_turn, poll, cancel_turn, status,
+tool_result, and for the provider's Web terminal inject_input / interrupt_turn.
 A turn runs as a background asyncio task; its events go to the per-turn
 EventLog on the session workspace, and the provider pulls them with `poll`.
 """
@@ -8,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import logging
 import re
@@ -26,6 +28,8 @@ log = logging.getLogger("botmux_container")
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 ATTACHMENT_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
+MAX_INJECT_CHARS = 8000
+INTERRUPT_GRACE_S = 10
 
 Emit = Callable[[dict[str, Any]], None]
 
@@ -50,6 +54,12 @@ class TurnDriver(Protocol):
     async def run(self, req: TurnRequest, emit: Emit) -> None:
         """Run one turn. Must emit exactly one `final` or raise."""
 
+    async def inject(self, turn_id: str, text: str) -> bool:
+        """Queue a user message into the running turn; False if it no longer accepts input."""
+
+    async def interrupt(self, turn_id: str) -> bool:
+        """Stop the running turn cleanly (it then ends with a cancelled failure)."""
+
 
 class OpError(Exception):
     def __init__(self, code: str, message: str):
@@ -64,7 +74,7 @@ class Service:
         workspace: Path,
         driver: TurnDriver,
         on_task_start: Callable[["TurnRequest"], Any] = lambda _req: None,
-        on_task_end: Callable[[Any], None] = lambda _token: None,
+        on_task_end: Callable[[Any, Optional[dict[str, Any]]], None] = lambda _token, _terminal: None,
     ):
         self.workspace = workspace
         self.driver = driver
@@ -112,6 +122,8 @@ class Service:
             "cancel_turn": self._cancel_turn,
             "status": self._status,
             "tool_result": self._tool_result,
+            "inject_input": self._inject_input,
+            "interrupt_turn": self._interrupt_turn,
         }.get(op)
         if handler is None:
             return _error("unsupported_op", f"unsupported op: {op}")
@@ -223,9 +235,10 @@ class Service:
         # baggage) scopes to this turn only.
         token = self._on_task_start(req)
         finished = False
+        terminal: Optional[dict[str, Any]] = None
 
         def emit(event: dict[str, Any]) -> None:
-            nonlocal finished
+            nonlocal finished, terminal
             if finished:
                 return
             if event.get("type") == "thread" and isinstance(event.get("threadId"), str):
@@ -233,6 +246,7 @@ class Service:
             elog.append(event)
             if event.get("type") in ("final", "failure"):
                 finished = True
+                terminal = event
 
         self._emitters[req.turn_id] = emit
         try:
@@ -251,7 +265,7 @@ class Service:
             self._emitters.pop(req.turn_id, None)
             elog.mark_done()
             self._tasks.pop(req.turn_id, None)
-            self._on_task_end(token)
+            self._on_task_end(token, terminal)
 
     async def _poll(self, p: dict[str, Any], _ctx: dict[str, Any]) -> dict[str, Any]:
         turn_id = p.get("turnId")
@@ -279,12 +293,47 @@ class Service:
         task = self._tasks.get(turn_id) if isinstance(turn_id, str) else None
         if task is None:
             return {"cancelled": False}
-        task.cancel()
-        try:
-            await asyncio.wait_for(asyncio.shield(task), timeout=10)
-        except (asyncio.CancelledError, asyncio.TimeoutError):
-            pass
+        # A clean interrupt first (the CLI stops the step and the turn ends with
+        # its own cancelled failure); cancel the task if that does not settle.
+        if await self._try_interrupt(turn_id):
+            with contextlib.suppress(asyncio.TimeoutError, asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(task), timeout=INTERRUPT_GRACE_S)
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.TimeoutError, asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(task), timeout=10)
         return {"cancelled": True}
+
+    async def _inject_input(self, p: dict[str, Any], _ctx: dict[str, Any]) -> dict[str, Any]:
+        turn_id, text = p.get("turnId"), p.get("text")
+        if not isinstance(turn_id, str) or not isinstance(text, str) or not text.strip():
+            raise OpError("bad_request", "turnId and a non-empty text are required")
+        if len(text) > MAX_INJECT_CHARS:
+            raise OpError("bad_request", f"text is longer than {MAX_INJECT_CHARS} characters")
+        emit = self._emitters.get(turn_id)
+        inject = getattr(self.driver, "inject", None)
+        if emit is None or inject is None:
+            raise OpError("not_accepting_input", f"turn {turn_id} is not running")
+        if not await inject(turn_id, text):
+            raise OpError("not_accepting_input", f"turn {turn_id} is ending")
+        emit({"type": "progress", "text": f"↳ 用户插话：{text}"})
+        return {"injected": True}
+
+    async def _interrupt_turn(self, p: dict[str, Any], _ctx: dict[str, Any]) -> dict[str, Any]:
+        turn_id = p.get("turnId")
+        if not isinstance(turn_id, str):
+            raise OpError("bad_request", "turnId is required")
+        return {"interrupted": await self._try_interrupt(turn_id)}
+
+    async def _try_interrupt(self, turn_id: str) -> bool:
+        interrupt = getattr(self.driver, "interrupt", None)
+        if turn_id not in self._emitters or interrupt is None:
+            return False
+        try:
+            return bool(await interrupt(turn_id))
+        except Exception:  # noqa: BLE001 - the caller falls back to cancelling
+            log.exception("interrupt of turn %s failed", turn_id)
+            return False
 
     async def _status(self, _p: dict[str, Any], _ctx: dict[str, Any]) -> dict[str, Any]:
         thread_id = None
