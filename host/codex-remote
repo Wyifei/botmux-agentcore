@@ -1,0 +1,6 @@
+#!/bin/bash
+# botmux remote-runner entry for bots backed by the Codex runtime.
+# The provider is the same for every agent; the bot's env (written by
+# configure-bot.sh) points it at this agent's AgentCore runtime. This wrapper
+# only gives bots.json, logs and `ps` a name that says which agent it is.
+exec /usr/local/bin/node /opt/botmux-agentcore/provider/bin/botmux-agentcore-runner.mjs "$@"

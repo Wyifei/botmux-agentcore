@@ -10,10 +10,11 @@ setup() {
   export HOME="$T/home" BOTMUX_AGENTCORE_DIR="$T/opt"
   mkdir -p "$HOME/.botmux" "$T/opt/provider/bin" "$T/stub"
   echo '#!/usr/bin/env node' > "$T/opt/provider/bin/botmux-agentcore-runner.mjs"
+  mkdir -p "$T/opt/bin" && touch "$T/opt/bin/claude-remote" "$T/opt/bin/codex-remote"
   printf 'TRANSFER_BUCKET=b\nAWS_REGION=ap-northeast-1\n' > "$T/opt/env"
   cat > "$T/stub/aws" <<'S'
 #!/bin/bash
-echo '[{"OutputKey":"RuntimeArn","OutputValue":"arn:runtime/x"},{"OutputKey":"CapacityProviderId","OutputValue":"cp-1"},{"OutputKey":"LedgerTable","OutputValue":"ledger-1"}]'
+echo '[{"OutputKey":"RuntimeArn","OutputValue":"arn:runtime/x"},{"OutputKey":"CapacityProviderId","OutputValue":"cp-1"},{"OutputKey":"LedgerTable","OutputValue":"ledger-1"},{"OutputKey":"CodexRuntimeArn","OutputValue":"arn:runtime/codex"},{"OutputKey":"CodexCapacityProviderId","OutputValue":"cp-codex"}]'
 S
   printf '#!/bin/bash\necho "$@" >> "%s/botmux.log"\n[ "$1" = status ] && echo "botmux-0  1  online"\nexit 0\n' "$T" > "$T/stub/botmux"
   printf '#!/bin/bash\necho ec2-user\n' > "$T/stub/id"
@@ -29,14 +30,15 @@ cat > "$HOME/.botmux/bots.json" <<'J'
 J
 bash "$HERE/configure-bot.sh" --git-repo owner/repo > "$T/out" 2>&1 || { cat "$T/out"; fail "configure failed"; }
 a=$(jq -c '.[0]' "$HOME/.botmux/bots.json")
-jq -e '.larkAppSecret == "s1" and .backendType == "remote-runner" and (.cliPathOverride | endswith("botmux-agentcore-runner.mjs"))
+jq -e '.larkAppSecret == "s1" and .backendType == "remote-runner" and (.cliPathOverride | endswith("/bin/claude-remote"))
+  and .displayName == "Claude Code (AgentCore)"
   and .env.AGENTCORE_RUNTIME_ARN == "arn:runtime/x" and .env.AGENTCORE_CAPACITY_PROVIDER_ID == "cp-1"
   and .env.AGENTCORE_LEDGER_TABLE == "ledger-1" and .env.AWS_REGION == "ap-northeast-1"
   and .env.AGENTCORE_GIT_REPO == "owner/repo" and (.remoteRunner.requiredCapabilities | index("turn_recovery"))
   and .allowedUsers == ["x"]' <<<"$a" >/dev/null || fail "bot not configured: $a"
 jq -e '.[1] == {"larkAppId":"cli_b","larkAppSecret":"s2","cliId":"claude-code"}' "$HOME/.botmux/bots.json" >/dev/null || fail "other bot changed"
 [ "$(stat -f %Lp "$HOME/.botmux/bots.json" 2>/dev/null || stat -c %a "$HOME/.botmux/bots.json")" = 600 ] || fail "bots.json is not mode 600"
-[ -x "$T/opt/provider/bin/botmux-agentcore-runner.mjs" ] || fail "provider entry not executable"
+[ -x "$T/opt/provider/bin/botmux-agentcore-runner.mjs" ] && [ -x "$T/opt/bin/claude-remote" ] || fail "entries not executable"
 grep -q restart "$T/botmux.log" || fail "botmux was not restarted"
 ls "$HOME/.botmux/" | grep -q 'bots.json.bak-' || fail "no backup"
 ! grep -q s1 "$T/out" || fail "secret printed"
@@ -59,5 +61,13 @@ grep -q -- '--app-id' "$T/out" || fail "no hint to use --app-id"
 echo '[{"larkAppId":"cli_only","cliId":"claude-code"}]' > "$HOME/.botmux/bots.json"
 bash "$HERE/configure-bot.sh" --no-restart > /dev/null
 jq -e '.[0].cliId == "remote-runner" and .[0].env.AGENTCORE_LEDGER_TABLE == "ledger-1"' "$HOME/.botmux/bots.json" >/dev/null || fail "single bot not configured"
+
+# 5. --agent codex points the bot at the Codex runtime through codex-remote
+echo '[{"larkAppId":"cli_c","cliId":"remote-runner","displayName":"old"}]' > "$HOME/.botmux/bots.json"
+bash "$HERE/configure-bot.sh" --agent codex --no-restart > /dev/null
+jq -e '.[0].displayName == "Codex (AgentCore)" and (.[0].cliPathOverride | endswith("/bin/codex-remote"))
+  and .[0].env.AGENTCORE_RUNTIME_ARN == "arn:runtime/codex" and .[0].env.AGENTCORE_CAPACITY_PROVIDER_ID == "cp-codex"' \
+  "$HOME/.botmux/bots.json" >/dev/null || fail "codex agent not configured"
+if bash "$HERE/configure-bot.sh" --agent nope --no-restart > /dev/null 2>&1; then fail "unknown agent accepted"; fi
 
 echo "configure-bot.sh: all tests passed"
