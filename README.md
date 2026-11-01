@@ -100,7 +100,7 @@ Claude 的工作目录是 `/mnt/workspace/project`。配置了 `AGENTCORE_GIT_RE
 | AWS 账号和部署权限 | 部署时会创建 IAM 角色、VPC、EC2、ECR、CodeBuild、Lambda、DynamoDB、KMS、S3 和 AgentCore 资源，建议用有管理员权限的身份部署 |
 | 区域 | 区域里要同时有 AgentCore Runtime（含 Instances 计算类型）、Gateway、Identity 和 Agent Registry。默认是东京 `ap-northeast-1`，新加坡没有 Agent Registry |
 | Bedrock 模型权限 | 运行时调用的模型 `global.anthropic.claude-sonnet-5-5`（`botmux:model`）在该区域可用，且账号已开通 |
-| CloudWatch Transaction Search | 该区域的 trace 目的地设为 CloudWatch Logs，GenAI Observability 才能显示 trace（每个账号和区域设置一次） |
+| CloudWatch Transaction Search | 在 CloudWatch 控制台的 Application Signals → Transaction Search 里启用。启用后，trace 会写进 CloudWatch Logs，GenAI Observability 才能显示 trace。每个账号和区域只需设置一次 |
 | CDK bootstrap | 目标账号和区域执行过 `cdk bootstrap`（见部署第 3 步） |
 
 ### 其他账号
@@ -118,9 +118,20 @@ Claude 的工作目录是 `/mnt/workspace/project`。配置了 `AGENTCORE_GIT_RE
 | AWS CLI | v2 | 部署凭证、创建 Identity 凭证、上传文件 |
 | [Session Manager 插件](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html) | 最新版 | 登录 botmux 主机、端口转发 |
 | git | 任意 | 获取本仓库 |
-| Python | ≥ 3.11 | 可选：发布技能（`publish_skill.py`，需要 boto3）、跑容器测试 |
+| Python | ≥ 3.11 | 可选：发布技能、跑容器测试。在仓库根目录建一个虚拟环境：`python3 -m venv .venv && .venv/bin/pip install boto3` |
 
-**不需要 Docker**：容器镜像在部署时由 CodeBuild 构建。AWS CDK CLI 是 `infra/cdk` 的开发依赖，`npm ci` 时会一并装上。botmux 主机上需要的软件（botmux、Node、jq）都由 user data 自动安装。
+**不需要 Docker**：容器镜像在部署时由 CodeBuild 构建。
+
+**也不需要单独安装 AWS CDK**：它是 `infra/cdk` 的开发依赖，`npm ci` 时会一并装上。
+
+**部署完成后，下面这些不用手工处理**：
+- botmux 主机由 `cdk deploy` 创建；
+- provider 代码由 `cdk deploy` 从本仓库自动发布到中转桶；
+- 主机首次启动时，user data 会自动装好 botmux、Node 和 provider。
+
+需要人工完成的只有：
+- 创建两份 GitHub PAT、修改 `cdk.json`（部署第 1–2 步）；
+- 登录主机，运行 `botmux setup`，用飞书扫码创建应用（部署第 4 步）。
 
 ## 部署
 
@@ -145,6 +156,12 @@ read -s GH_PAT && aws bedrock-agentcore-control create-api-key-credential-provid
 把返回结果里的 `credentialProviderArn` 和 `apiKeySecretArn` 填进下一步的 `cdk.json`。以后要换 token，把命令里的 `create-` 换成 `update-` 即可，不用重新部署。
 
 ### 2. 修改 `infra/cdk/cdk.json` 的 `context`
+
+仓库里的 `cdk.json` 填的是示例账号的值。在新环境里，至少要改这几项：
+- `botmux:account`；
+- 四个 GitHub PAT 的 ARN，换成第 1 步返回的值。
+
+`cdk.context.json` 里是 CDK 查询结果的缓存，比如可用区和 botmux 主机的 AMI。缓存按账号和区域分开记录，首次部署时会自动加上你账号的条目，不用手工改，但要把它提交进版本库（见第 5 步的说明）。
 
 | 键 | 含义 | 默认值 |
 |---|---|---|
@@ -230,9 +247,11 @@ botmux status
 
 主机上的 provider 直接用实例角色访问 AgentCore，**不需要配置 AWS 密钥**。
 
-### 5. 上传文件、更新 provider
+### 5. 更新 provider、上传文件（按需）
 
-SSM 会话不支持 scp，文件要经过中转桶传。桶里 `uploads/` 下的文件 7 天后自动删除。
+**provider 不需要手工上传**：每次 `cdk deploy` 都会把仓库里的 `provider/` 自动同步到中转桶的 `provider/` 下，主机首次启动时从这里安装。
+
+**上传文件（可选）**：只有你想把自己的文件带到主机上时才需要，比如自己构建的 botmux、一份现成的 `bots.json`。SSM 会话不支持 scp，文件要经过中转桶传。桶里 `uploads/` 下的文件 7 天后自动删除。
 
 ```bash
 # 本机：上传文件，比如自己构建的 botmux，或者一份现成的 bots.json
@@ -242,7 +261,7 @@ aws s3 cp ./my-file s3://<HostTransferBucketName>/uploads/my-file
 aws s3 cp s3://$(grep TRANSFER_BUCKET /opt/botmux-agentcore/env | cut -d= -f2)/uploads/my-file ~/
 ```
 
-每次 `cdk deploy` 都会把最新的 provider 发布到中转桶，但**主机不会自动更新**。部署后要在主机上运行：
+**更新 provider**：主机只在首次启动时自动安装 provider，**之后不会自动更新**。以后修改代码、重新部署后，要在主机上运行：
 
 ```bash
 /opt/botmux-agentcore/update-provider.sh && botmux restart
@@ -250,7 +269,9 @@ aws s3 cp s3://$(grep TRANSFER_BUCKET /opt/botmux-agentcore/env | cut -d= -f2)/u
 
 > 主机的根卷上保存着 botmux 的全部状态，也就是 `~/.botmux` 下的配置和会话数据库。为了防止它被误替换：
 > - 主机开启了终止保护；
-> - 系统镜像（AMI）固定在 `infra/cdk/cdk.context.json` 里，部署时不会换成新镜像。不要删除这个文件里的 AMI 条目。
+> - 系统镜像（AMI）固定在 `infra/cdk/cdk.context.json` 里，部署时不会换成新镜像。首次部署后，把这个文件提交进版本库，之后也不要删除里面的 AMI 条目。如果换了一台机器部署时缺少这个文件，CDK 会查到最新的 AMI，从而替换 botmux 主机。
+
+> **删除整个栈时**：要先关闭 botmux 主机的终止保护（`aws ec2 modify-instance-attribute --instance-id <BotmuxHostInstanceId> --no-disable-api-termination`），否则 `cdk destroy` 会失败。回收记录表和 KMS 密钥设置为删除栈时保留，需要的话要手动删除。
 
 ### 6. 访问 Dashboard 和 Web 终端
 
