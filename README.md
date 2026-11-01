@@ -215,41 +215,55 @@ sudo su - ec2-user
 # 检查首次启动的安装日志，末尾不应该有报错
 sudo tail -n 30 /var/log/cloud-init-output.log
 botmux --version
-ls /opt/botmux-agentcore              # provider/  update-provider.sh  bots.agentcore.json  env
+ls /opt/botmux-agentcore/bin           # bootstrap.sh  configure-bot.sh  update.sh
 ```
 
-主机首次启动时，user data 已经装好了下面这些：
+主机首次启动时，已经自动装好了这些：
 - botmux：官方单文件安装版，在 `~/.botmux/bin/botmux`；
 - Node 22：provider 需要；
 - provider：在 `/opt/botmux-agentcore/provider`，依赖已装好；
-- `/opt/botmux-agentcore/bots.agentcore.json`：AgentCore bot 的配置片段，部署输出已经填好。
+- 主机脚本：在 `/opt/botmux-agentcore/bin`，已加入 `ec2-user` 的 PATH。
 
-接着在主机上完成 botmux 的初始配置：
+接着在主机上完成 botmux 的初始配置，共三步：
+
+**第 1 步：创建飞书应用。**
 
 ```bash
-# 1. 创建飞书应用并生成 ~/.botmux/bots.json。终端里会显示二维码，用飞书扫码；也可以选择手动填写凭证
 botmux setup
+```
 
-# 2. 把要接 AgentCore 的那个 bot 改成 remote-runner（把 cli_xxx 换成它的 larkAppId）
-cp -p ~/.botmux/bots.json ~/.botmux/bots.json.bak
-jq --slurpfile ac /opt/botmux-agentcore/bots.agentcore.json \
-  'map(if .larkAppId == "cli_xxx" then . + $ac[0] else . end)' ~/.botmux/bots.json > /tmp/bots.json \
-  && install -m 600 /tmp/bots.json ~/.botmux/bots.json && rm /tmp/bots.json
+`botmux setup` 会生成 `~/.botmux/bots.json`。终端里会显示二维码，用飞书扫码；也可以选择手动填写凭证。选择 CLI 时建议选 `remote-runner`；选别的也可以，第 2 步会改过来。
 
-# 3. 按需给这个 bot 的 env 补充变量，比如新话题自动 clone 的仓库（见「bot 配置参考」）
-#    "AGENTCORE_GIT_REPO": "owner/repo"
+**第 2 步：把这个 bot 接到 AgentCore。**
 
-# 4. 启动 botmux，并设为开机自启
-botmux start
+```bash
+configure-bot.sh                              # 或者：configure-bot.sh --git-repo owner/repo
+```
+
+`botmux setup` 只生成飞书应用的基本配置，它不知道 provider 在哪，也不知道要连哪个 AgentCore runtime。这一步由脚本 `configure-bot.sh` 完成：
+- **选 bot**：自动选中 `cliId` 为 `remote-runner` 的 bot，或者 `bots.json` 里唯一的 bot。有多个候选时，脚本会列出来，请用 `--app-id cli_xxx` 指定。
+- **读部署信息**：从这次部署的 CloudFormation 栈读出 runtime ARN、capacity provider ID 和回收记录表，不需要手工填写。
+- **改配置**：先备份 `bots.json`，再写入 `backendType`、`cliPathOverride`、`remoteRunner`、`env`。飞书凭证、`allowedUsers`、你自己加的 env 变量都会保留。
+- **重启**：最后启动或重启 botmux。
+
+脚本可以重复运行，比如以后某次部署替换了 runtime，再运行一次就会更新成新的值。
+- `--git-repo owner/repo` / `--git-branch`：新话题自动 clone 的仓库和分支；
+- `--no-restart`：只改配置，不重启 botmux。
+
+**第 3 步：设为开机自启。**
+
+```bash
 botmux autostart enable
 botmux status
 ```
+
+然后在飞书里给 bot 发一条消息。第一条要等 EC2 冷启动，大约 55–100 秒后才开始有输出。
 
 主机上的 provider 直接用实例角色访问 AgentCore，**不需要配置 AWS 密钥**。
 
 ### 5. 更新 provider、上传文件（按需）
 
-**provider 不需要手工上传**：每次 `cdk deploy` 都会把仓库里的 `provider/` 自动同步到中转桶的 `provider/` 下，主机首次启动时从这里安装。
+**provider 和主机脚本不需要手工上传**：每次执行 `cdk deploy`，CDK 都会把**你执行部署时这份本地代码**里的 `provider/` 和 `host/` 目录，自动同步到中转桶的 `provider/` 和 `host/` 下。本地没有提交的改动也会一起同步。主机首次启动时从中转桶安装。
 
 **上传文件（可选）**：只有你想把自己的文件带到主机上时才需要，比如自己构建的 botmux、一份现成的 `bots.json`。SSM 会话不支持 scp，文件要经过中转桶传。桶里 `uploads/` 下的文件 7 天后自动删除。
 
@@ -261,10 +275,10 @@ aws s3 cp ./my-file s3://<HostTransferBucketName>/uploads/my-file
 aws s3 cp s3://$(grep TRANSFER_BUCKET /opt/botmux-agentcore/env | cut -d= -f2)/uploads/my-file ~/
 ```
 
-**更新 provider**：主机只在首次启动时自动安装 provider，**之后不会自动更新**。以后修改代码、重新部署后，要在主机上运行：
+**更新 provider 和主机脚本**：主机只在首次启动时自动安装，**之后不会自动更新**。以后修改代码、重新部署后，要在主机上运行：
 
 ```bash
-/opt/botmux-agentcore/update-provider.sh && botmux restart
+update.sh && botmux restart
 ```
 
 > 主机的根卷上保存着 botmux 的全部状态，也就是 `~/.botmux` 下的配置和会话数据库。为了防止它被误替换：
@@ -305,7 +319,7 @@ provider 会使用本机的默认 AWS 凭证。如果要用最小权限，可以
 
 ## bot 配置参考
 
-AgentCore bot 在 `~/.botmux/bots.json` 里的关键字段如下，`bots.agentcore.json` 已经包含了这些：
+AgentCore bot 在 `~/.botmux/bots.json` 里的关键字段如下。在 botmux 主机上，`configure-bot.sh` 会写好这些字段；在本机运行时要手工配置：
 
 - `cliId` 和 `backendType` 都是 `remote-runner`，`cliPathOverride` 指向 provider 入口。
 - `remoteRunner.expectedProvider` 设为 `agentcore`。
@@ -378,6 +392,17 @@ E2E_SCENARIO=steer E2E_FULL=1 node test/e2e-agentcore.mjs
 | `git` | `git clone` 成功，`git push` 被拒绝 |
 
 测试结束时只执行 `/close`，不会删除会话，所以每次运行都会留下一块卷，7 天后自动回收。
+
+## 常见问题
+
+| 现象 | 原因和处理 |
+|---|---|
+| 飞书里报"无法启动 Remote Runner：找不到可执行文件「botmux-remote-runner」" | 这个 bot 只有 `"cliId": "remote-runner"`，缺少 `cliPathOverride` 等配置。运行 `configure-bot.sh`（部署第 4 步的第 2 步） |
+| 飞书里报"找不到可执行文件「/opt/botmux-agentcore/provider/bin/botmux-agentcore-runner.mjs」"，日志里是 `EACCES` | provider 入口文件没有执行权限（从 S3 同步下来的文件不带执行权限）。运行 `configure-bot.sh` 或 `update.sh` 会自动补上；手工修复用 `chmod +x` 这个文件 |
+| 第一次失败的会话一直处于 active | 那个会话的 provider 从没启动成功，botmux 关不掉它。修好之后在那个话题里发 `/close` |
+| 第一条消息很久没有输出 | 正常情况是冷启动 55–100 秒。超过 5 分钟（`handshakeTimeoutMs`）会报超时，到 `~/.botmux/logs/` 下的 daemon 日志里找 `[agentcore-runner]` 开头的行（provider 的诊断输出） |
+| 报 `AccessDenied` 或凭证相关的错误 | 在 botmux 主机上，provider 用的是实例角色，不要在 bot 的 `env` 里设置 `AWS_PROFILE` 或密钥。在本机运行时，检查本机的 AWS 凭证是否过期 |
+| 主机上找不到 `botmux` 或 `configure-bot.sh` 命令 | 没有切换到 `ec2-user`（`sudo su - ec2-user`），或者首次启动的安装还没跑完（看 `/var/log/cloud-init-output.log`） |
 
 ## 已知限制
 

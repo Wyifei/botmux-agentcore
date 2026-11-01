@@ -312,13 +312,16 @@ loop:
 
 - **网络**：放在私有子网，没有公网 IP，安全组没有入站规则。botmux 用出站长连接接飞书，provider 出站调用 AgentCore，都不需要入站。人只能通过 SSM Session Manager 登录，Dashboard 和 Web 终端用 SSM 端口转发访问。
 - **权限**：实例角色 = `AmazonSSMManagedInstanceCore` + provider 托管策略 + 中转桶只读。provider 的默认凭证链直接用实例角色，主机上不放任何 AWS 密钥。
-- **user data**（只在首次启动时运行）：
-  1. 安装 git、jq，以及固定版本、校验过 sha256 的 Node（provider 要用；botmux 本身是自包含二进制，不依赖 Node）；
-  2. 生成 `/opt/botmux-agentcore/update-provider.sh` 并运行：从中转桶的 `provider/` 同步代码，然后 `npm ci --omit=dev`；
-  3. 写出 `/opt/botmux-agentcore/bots.agentcore.json`：AgentCore bot 的配置片段，部署输出已经填好，用户在 `botmux setup` 之后合并进 `bots.json`；
-  4. 以 `ec2-user` 运行 botmux 官方安装脚本（`botmux:botmuxVersion` 可以固定版本）；
-  5. `loginctl enable-linger ec2-user`，让 botmux 的用户级服务在没有登录会话时也能运行。
-- **provider 的发布**：`BucketDeployment` 在每次部署时把 `provider/`（不含 `node_modules` 和测试）同步到中转桶的 `provider/`。主机不会自动更新，部署后在主机上运行 `update-provider.sh`，再重启 botmux。实例在发布完成后才创建，所以首次启动时代码一定已经在桶里。
+- **user data 保持最小、不变**：只写 `/opt/botmux-agentcore/env`（中转桶、区域、栈名、botmux 版本），然后从中转桶下载 `host/bootstrap.sh` 并运行。安装逻辑都在仓库的 `host/` 目录里。改这些脚本不会改 user data；改 user data 会让下一次部署把主机停机再启动。
+- **`host/bootstrap.sh`**（首次启动，root）：
+  1. 安装 git、jq、CJK 字体（卡片截图用；找不到包时只告警），以及固定版本、校验过 sha256 的 Node（provider 要用；botmux 本身是自包含二进制，不依赖 Node）；
+  2. 运行 `update.sh` 安装 provider 和主机脚本；
+  3. 以 `ec2-user` 运行 botmux 官方安装脚本（`botmux:botmuxVersion` 可以固定版本）；
+  4. `loginctl enable-linger ec2-user`，让 botmux 的用户级服务在没有登录会话时也能运行；
+  5. 把 `/opt/botmux-agentcore/bin` 加进 `ec2-user` 的 PATH。
+- **`host/update.sh`**（ec2-user）：从中转桶同步 `host/` 和 `provider/`，补上执行权限（S3 不保存文件权限，而 botmux 直接执行 provider 入口），然后 `npm ci --omit=dev`。
+- **`host/configure-bot.sh`**（ec2-user，在 `botmux setup` 之后）：从 CloudFormation 读本栈的 `RuntimeArn`、`CapacityProviderId`、`LedgerTable`（主机角色只对本栈有 `cloudformation:DescribeStacks`），选出要接的 bot（`cliId` 为 `remote-runner` 的，或唯一的那个，或 `--app-id`），备份后用 `jq` 写入 `backendType`、`cliPathOverride`、`remoteRunner`、`env`，保留其他字段和手工加的 env，最后启动或重启 botmux。每次运行都重新读部署输出，所以 runtime 被替换后再运行一次就会更新。测试在 `host/test/test-configure-bot.sh`（用桩替换 aws、botmux、id）。
+- **发布**：两个 `BucketDeployment` 在每次部署时，把执行部署的那份本地代码里的 `provider/`（不含 `node_modules` 和测试）和 `host/`（不含测试）同步到中转桶。实例在两者都完成后才创建，所以首次启动时文件一定已经在桶里。主机不会自动更新，部署后在主机上运行 `update.sh`。
 - **中转桶的 `uploads/`**：给用户上传文件用（自己构建的 botmux、配置文件），7 天后自动删除。SSM 会话不支持 scp，所以文件走这个桶中转。
 - **不被误替换**：botmux 的状态（`~/.botmux` 下的 `bots.json`、会话数据库、日志）在根卷上，实例被替换就全丢了。所以 AMI 固定在 `cdk.context.json` 里（`cachedInContext`），不会因为 Amazon Linux 发了新版本而替换实例；实例开启了终止保护；user data 的变化不会触发替换。
 

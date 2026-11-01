@@ -459,9 +459,10 @@ export class BotmuxAgentCoreStack extends Stack {
    *   an outbound long connection; people reach the host with SSM Session
    *   Manager (shell, and port forwarding for the dashboard / Web terminal).
    * - The instance role carries the provider policy, so no AWS keys live on it.
-   * - The provider is published to the transfer bucket (provider/) and
-   *   installed by user data; /opt/botmux-agentcore/update-provider.sh pulls a
-   *   newer one after a deploy. uploads/ is for files people bring over.
+   * - cdk deploy publishes the provider (provider/) and the host scripts
+   *   (host/: bootstrap, update, configure-bot) from this checkout to the
+   *   transfer bucket; first boot installs them, bin/update.sh pulls newer
+   *   ones later. uploads/ is for files people bring over.
    * - The host keeps botmux's state (bots.json, sessions) on its root volume,
    *   so it must never be replaced by accident: the AMI is pinned in
    *   cdk.context.json and API termination is disabled.
@@ -492,65 +493,30 @@ export class BotmuxAgentCoreStack extends Stack {
       vpc, allowAllOutbound: true, description: 'botmux host: egress only (Lark long connection, AgentCore)',
     });
 
-    const home = '/home/ec2-user';
+    const hostScripts = new s3deploy.BucketDeployment(this, 'HostScripts', {
+      sources: [s3deploy.Source.asset(`${REPO_ROOT}host`, { exclude: ['test'] })],
+      destinationBucket: transfer,
+      destinationKeyPrefix: 'host/',
+    });
+    // configure-bot.sh reads RuntimeArn etc. from the stack on every run.
+    role.addToPolicy(new iam.PolicyStatement({ actions: ['cloudformation:DescribeStacks'], resources: [this.stackId] }));
+
+    // User data stays minimal and stable: it only records where things are and
+    // runs host/bootstrap.sh from the bucket. Changing user data stops and
+    // starts the instance on the next deploy; changing bootstrap.sh does not.
     const opt = '/opt/botmux-agentcore';
-    const node = 'v22.12.0';
-    const nodeSha256 = '8cfd5a8b9afae5a2e0bd86b0148ca31d2589c0ea669c2d0b11c132e35d90ed68';
-    const bucket = transfer.bucketName;
-    const remoteRunnerBot = JSON.stringify({
-      cliId: 'remote-runner',
-      backendType: 'remote-runner',
-      displayName: 'Claude Code (AgentCore)',
-      cliPathOverride: `${opt}/provider/bin/botmux-agentcore-runner.mjs`,
-      remoteRunner: {
-        expectedProvider: 'agentcore',
-        handshakeTimeoutMs: 300000,
-        requiredCapabilities: [
-          'start', 'resume', 'turn', 'cancel', 'detach', 'reattach', 'status',
-          'outbound_message', 'outbound_message_explicit_mention', 'outbound_message_final',
-          'session_tool', 'session_tool_schedule', 'session_tool_schedule_actor', 'turn_recovery',
-        ],
-      },
-      env: {
-        AGENTCORE_RUNTIME_ARN: runtimeArn,
-        AGENTCORE_CAPACITY_PROVIDER_ID: capacityProvider.attrCapacityProviderId,
-        AGENTCORE_LEDGER_TABLE: ledger.tableName,
-        AWS_REGION: this.region,
-      },
-    }, null, 2);
     const userData = ec2.UserData.forLinux();
     userData.addCommands(
       'set -euxo pipefail',
-      'dnf install -y git tar xz jq',
-      // Node for the provider, pinned and checksummed (botmux itself bundles its runtime).
-      `curl -fsSL -o /tmp/node.tar.xz https://nodejs.org/dist/${node}/node-${node}-linux-arm64.tar.xz`,
-      `echo "${nodeSha256}  /tmp/node.tar.xz" | sha256sum -c -`,
-      'tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 && rm /tmp/node.tar.xz',
-      `install -d -o ec2-user -g ec2-user ${opt}`,
-      `cat > ${opt}/update-provider.sh <<'SCRIPT'`,
-      '#!/bin/bash',
-      '# Pull the provider published by the latest cdk deploy and install its dependencies.',
-      'set -euo pipefail',
-      'export PATH=/usr/local/bin:$PATH',
-      `aws s3 sync --region ${this.region} --delete s3://${bucket}/provider/ ${opt}/provider/ --exclude 'node_modules/*'`,
-      `cd ${opt}/provider && npm ci --omit=dev --no-audit --no-fund`,
-      'SCRIPT',
-      `chmod 755 ${opt}/update-provider.sh && chown ec2-user:ec2-user ${opt}/update-provider.sh`,
-      `sudo -u ec2-user ${opt}/update-provider.sh`,
-      // The remote-runner bot entry to merge into ~/.botmux/bots.json after `botmux setup`.
-      `cat > ${opt}/bots.agentcore.json <<'JSON'`,
-      remoteRunnerBot,
-      'JSON',
-      `chown ec2-user:ec2-user ${opt}/bots.agentcore.json`,
+      `mkdir -p ${opt}`,
       `cat > ${opt}/env <<'ENV'`,
-      `TRANSFER_BUCKET=${bucket}`,
+      `TRANSFER_BUCKET=${transfer.bucketName}`,
       `AWS_REGION=${this.region}`,
+      `STACK_NAME=${this.stackName}`,
+      `BOTMUX_VERSION=${c.botmuxVersion}`,
       'ENV',
-      // botmux: the official single-binary installer, as ec2-user.
-      `sudo -u ec2-user -i bash -c 'curl -fsSL https://raw.githubusercontent.com/deepcoldy/botmux/master/install.sh | ${c.botmuxVersion ? `BOTMUX_VERSION=${c.botmuxVersion} ` : ''}sh'`,
-      // User services (botmux autostart) keep running without a login session.
-      'loginctl enable-linger ec2-user',
-      `echo 'export AWS_REGION=${this.region}' >> ${home}/.bashrc`,
+      `aws s3 cp --region ${this.region} s3://${transfer.bucketName}/host/bootstrap.sh /tmp/bootstrap.sh`,
+      'bash /tmp/bootstrap.sh',
     );
 
     const instance = new ec2.Instance(this, 'BotmuxHost', {
@@ -567,11 +533,11 @@ export class BotmuxAgentCoreStack extends Stack {
       blockDevices: [{ deviceName: '/dev/xvda', volume: ec2.BlockDeviceVolume.ebs(c.hostVolumeGiB, { volumeType: ec2.EbsDeviceVolumeType.GP3, encrypted: true }) }],
     });
     Tags.of(instance).add('Name', 'botmux-host');
-    // User data installs the provider from the bucket on first boot.
-    instance.node.addDependency(providerCode);
+    // User data installs the provider and host scripts from the bucket on first boot.
+    instance.node.addDependency(providerCode, hostScripts);
 
     new CfnOutput(this, 'BotmuxHostInstanceId', { value: instance.instanceId });
-    new CfnOutput(this, 'HostTransferBucketName', { value: bucket });
+    new CfnOutput(this, 'HostTransferBucketName', { value: transfer.bucketName });
     new CfnOutput(this, 'BotmuxHostConnect', {
       value: `aws ssm start-session --region ${this.region} --target ${instance.instanceId}`,
     });

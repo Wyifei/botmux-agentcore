@@ -1,0 +1,63 @@
+#!/bin/bash
+# Exercises configure-bot.sh against a fake host: stubbed aws / botmux / id.
+#   bash host/test/test-configure-bot.sh
+set -euo pipefail
+HERE=$(cd "$(dirname "$0")/.." && pwd)
+fail() { echo "FAIL: $*" >&2; exit 1; }
+
+setup() {
+  T=$(mktemp -d)
+  export HOME="$T/home" BOTMUX_AGENTCORE_DIR="$T/opt"
+  mkdir -p "$HOME/.botmux" "$T/opt/provider/bin" "$T/stub"
+  echo '#!/usr/bin/env node' > "$T/opt/provider/bin/botmux-agentcore-runner.mjs"
+  printf 'TRANSFER_BUCKET=b\nAWS_REGION=ap-northeast-1\n' > "$T/opt/env"
+  cat > "$T/stub/aws" <<'S'
+#!/bin/bash
+echo '[{"OutputKey":"RuntimeArn","OutputValue":"arn:runtime/x"},{"OutputKey":"CapacityProviderId","OutputValue":"cp-1"},{"OutputKey":"LedgerTable","OutputValue":"ledger-1"}]'
+S
+  printf '#!/bin/bash\necho "$@" >> "%s/botmux.log"\n[ "$1" = status ] && echo "botmux-0  1  online"\nexit 0\n' "$T" > "$T/stub/botmux"
+  printf '#!/bin/bash\necho ec2-user\n' > "$T/stub/id"
+  chmod +x "$T/stub/"*
+  export PATH="$T/stub:$PATH"
+}
+
+# 1. picks the remote-runner bot, keeps its secret and other bots, restarts
+setup
+cat > "$HOME/.botmux/bots.json" <<'J'
+[{"larkAppId":"cli_a","larkAppSecret":"s1","cliId":"remote-runner","allowedUsers":["x"]},
+ {"larkAppId":"cli_b","larkAppSecret":"s2","cliId":"claude-code"}]
+J
+bash "$HERE/configure-bot.sh" --git-repo owner/repo > "$T/out" 2>&1 || { cat "$T/out"; fail "configure failed"; }
+a=$(jq -c '.[0]' "$HOME/.botmux/bots.json")
+jq -e '.larkAppSecret == "s1" and .backendType == "remote-runner" and (.cliPathOverride | endswith("botmux-agentcore-runner.mjs"))
+  and .env.AGENTCORE_RUNTIME_ARN == "arn:runtime/x" and .env.AGENTCORE_CAPACITY_PROVIDER_ID == "cp-1"
+  and .env.AGENTCORE_LEDGER_TABLE == "ledger-1" and .env.AWS_REGION == "ap-northeast-1"
+  and .env.AGENTCORE_GIT_REPO == "owner/repo" and (.remoteRunner.requiredCapabilities | index("turn_recovery"))
+  and .allowedUsers == ["x"]' <<<"$a" >/dev/null || fail "bot not configured: $a"
+jq -e '.[1] == {"larkAppId":"cli_b","larkAppSecret":"s2","cliId":"claude-code"}' "$HOME/.botmux/bots.json" >/dev/null || fail "other bot changed"
+[ "$(stat -f %Lp "$HOME/.botmux/bots.json" 2>/dev/null || stat -c %a "$HOME/.botmux/bots.json")" = 600 ] || fail "bots.json is not mode 600"
+[ -x "$T/opt/provider/bin/botmux-agentcore-runner.mjs" ] || fail "provider entry not executable"
+grep -q restart "$T/botmux.log" || fail "botmux was not restarted"
+ls "$HOME/.botmux/" | grep -q 'bots.json.bak-' || fail "no backup"
+! grep -q s1 "$T/out" || fail "secret printed"
+
+# 2. running again keeps env added by hand and refreshes the stack values
+jq '.[0].env.EXTRA = "keep" | .[0].env.AGENTCORE_RUNTIME_ARN = "stale"' "$HOME/.botmux/bots.json" > "$T/j" && cp "$T/j" "$HOME/.botmux/bots.json"
+bash "$HERE/configure-bot.sh" --no-restart > /dev/null
+jq -e '.[0].env.EXTRA == "keep" and .[0].env.AGENTCORE_RUNTIME_ARN == "arn:runtime/x" and .[0].env.AGENTCORE_GIT_REPO == "owner/repo"' \
+  "$HOME/.botmux/bots.json" >/dev/null || fail "rerun lost or did not refresh env"
+
+# 3. two candidates and no --app-id: refuses without touching bots.json
+setup
+echo '[{"larkAppId":"cli_a","cliId":"claude-code"},{"larkAppId":"cli_b","cliId":"codex"}]' > "$HOME/.botmux/bots.json"
+before=$(cat "$HOME/.botmux/bots.json")
+if bash "$HERE/configure-bot.sh" > "$T/out" 2>&1; then fail "should refuse an ambiguous choice"; fi
+grep -q -- '--app-id' "$T/out" || fail "no hint to use --app-id"
+[ "$before" = "$(cat "$HOME/.botmux/bots.json")" ] || fail "bots.json changed on refusal"
+
+# 4. a single bot (whatever CLI setup chose) is picked
+echo '[{"larkAppId":"cli_only","cliId":"claude-code"}]' > "$HOME/.botmux/bots.json"
+bash "$HERE/configure-bot.sh" --no-restart > /dev/null
+jq -e '.[0].cliId == "remote-runner" and .[0].env.AGENTCORE_LEDGER_TABLE == "ledger-1"' "$HOME/.botmux/bots.json" >/dev/null || fail "single bot not configured"
+
+echo "configure-bot.sh: all tests passed"
