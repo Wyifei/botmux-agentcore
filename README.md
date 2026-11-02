@@ -73,7 +73,7 @@ Claude 的工作目录是 `/mnt/workspace/project`。配置了 `AGENTCORE_GIT_RE
 
 ### Web 终端
 
-点卡片上的终端链接即可打开。在 AWS 上运行时，要先做端口转发，见[部署第 6 步](#6-访问-dashboard-和-web-终端)。终端里看到的是 provider 渲染出来的画面，不是真终端：
+点卡片上的终端链接即可打开。在 AWS 上运行时，要先做端口转发，见[部署第 4 步](#4-访问-dashboard-和-web-终端)。终端里看到的是 provider 渲染出来的画面，不是真终端：
 
 | 操作 | 效果 |
 |---|---|
@@ -114,7 +114,7 @@ Claude 的工作目录是 `/mnt/workspace/project`。配置了 `AGENTCORE_GIT_RE
 | Bedrock 模型权限 | Claude Code：模型 `global.anthropic.claude-sonnet-5-5`（`botmux:model`）在部署区域可用，且账号已开通。Codex：OpenAI 模型 `openai.gpt-6.1-sol`（`botmux:codexModel`）在 `botmux:codexModelRegion` 可用 |
 | Codex 的模型区域 | Codex 通过 Bedrock 的 OpenAI 兼容接口（`bedrock-mantle`）调用模型。截至 2026-11-01，东京的这个接口还没有 GPT 系列模型，所以默认用 **us-east-1**：**提示词和代码会发到 us-east-1 处理**。有数据驻留要求时，要改 `botmux:codexModelRegion`，或者改用自己的模型后端 |
 | CloudWatch Transaction Search | 在 CloudWatch 控制台的 Application Signals → Transaction Search 里启用。启用后，trace 会写进 CloudWatch Logs，GenAI Observability 才能显示 trace。每个账号和区域只需设置一次 |
-| CDK bootstrap | 目标账号和区域执行过 `cdk bootstrap`（见部署第 3 步） |
+| CDK bootstrap | 目标账号和区域执行过 `cdk bootstrap`。部署向导会自动执行 |
 
 ### 其他账号
 
@@ -143,101 +143,30 @@ Claude 的工作目录是 `/mnt/workspace/project`。配置了 `AGENTCORE_GIT_RE
 - 主机首次启动时，user data 会自动装好 botmux、Node 和 provider。
 
 需要人工完成的只有：
-- 创建两份 GitHub PAT、修改 `cdk.json`（部署第 1–2 步）；
-- 登录主机，运行 `botmux setup`，用飞书扫码创建应用（部署第 4 步）。
+- 运行部署向导，在 GitHub 上生成两份 PAT（部署第 1 步）；
+- 登录主机，运行 `botmux setup`，用飞书扫码创建应用（部署第 2 步）。
 
 ## 部署
 
 整个系统是一个 CDK 栈 `BotmuxAgentCore`。
 
-**推荐：用部署向导完成第 1–3 步**，然后直接从第 4 步继续。
+### 1. 运行部署向导
+
+在仓库根目录运行：
 
 ```bash
-python3 deploy.py             # 逐项询问，直接回车即采用 [默认值]
-python3 deploy.py --dry-run   # 只预览 cdk.json 会改哪些项，不写入、不部署
-python3 deploy.py --yes       # 全部采用默认值
+python3 deploy.py
 ```
 
-向导依次完成：检查本机环境 → 两份 GitHub PAT → 询问部署参数 → 写入 `cdk.json` → `npm ci`、bootstrap、部署。
+向导会：
+1. 检查本机工具和 AWS 凭证；
+2. 准备两份 GitHub PAT：打开一个已预填权限的 GitHub 页面，你选好仓库、生成 token 后粘贴回来，向导验证后存进 AgentCore Identity；
+3. 逐项询问部署参数，直接回车即采用默认值，然后写入 `infra/cdk/cdk.json`；
+4. 安装依赖、首次部署时执行 bootstrap，然后部署。首次部署要创建 VPC、构建镜像、启动 botmux 主机，需要 20–40 分钟。
 
-PAT 这一步：GitHub 不提供创建 token 的 API，所以向导给出一个**权限已预填好**的 GitHub 链接（可以直接用浏览器打开），你只需选择仓库、点 Generate token，再把 token 粘贴回来（输入时不显示）。向导先用 GitHub API 验证 token，再自动在 AgentCore Identity 里创建凭证，并把 ARN 写进 `cdk.json`。token 默认 90 天过期；到期前重新运行向导，在"沿用现有 token"处选 `n` 即可换新，不用重新部署。栈已存在时，如果改了会删除卷的参数，向导要求输入 `DELETE-VOLUMES` 才继续。
+结束时会打印登录 botmux 主机的命令。`--dry-run` 只预览 `cdk.json` 的变化，不写入也不部署。参数含义、手工部署方法见[部署参考](#部署参考)。
 
-下面第 1–3 步是手工方式，向导做的就是这些。
-
-### 1. 在 AgentCore Identity 里创建两份 GitHub PAT
-
-| 名称 | 权限 | 给谁用 |
-|---|---|---|
-| `botmux-github-pat` | 读写 | Gateway（GitHub MCP） |
-| `botmux-github-readonly` | 只读 | 容器里的 git |
-
-在自己的终端里执行。用 `read -s` 输入 token，它不会出现在命令历史里：
-
-```bash
-read -s GH_PAT && aws bedrock-agentcore-control create-api-key-credential-provider \
-  --name botmux-github-pat --api-key "$GH_PAT" --region ap-northeast-1 && unset GH_PAT
-read -s GH_PAT && aws bedrock-agentcore-control create-api-key-credential-provider \
-  --name botmux-github-readonly --api-key "$GH_PAT" --region ap-northeast-1 && unset GH_PAT
-```
-
-把返回结果里的 `credentialProviderArn` 和 `apiKeySecretArn` 填进下一步的 `cdk.json`。以后要换 token，把命令里的 `create-` 换成 `update-` 即可，不用重新部署。
-
-### 2. 修改 `infra/cdk/cdk.json` 的 `context`
-
-仓库里的 `cdk.json` 填的是示例账号的值。在新环境里，至少要改这几项：
-- `botmux:account`；
-- 四个 GitHub PAT 的 ARN，换成第 1 步返回的值。
-
-`cdk.context.json` 里是 CDK 查询结果的缓存，比如可用区和 botmux 主机的 AMI。缓存按账号和区域分开记录，首次部署时会自动加上你账号的条目，不用手工改，但要把它提交进版本库（见第 5 步的说明）。
-
-| 键 | 含义 | 默认值 |
-|---|---|---|
-| `botmux:account` / `botmux:region` | 部署目标 | `ap-northeast-1` |
-| `botmux:namePrefix` | 所有固定资源名的前缀（runtime、capacity provider、Gateway、Registry、日志组、ECR 仓库、实例角色），1–6 个小写字母或数字。**部署之后不要再改**：改了会替换 runtime 和 capacity provider，删除所有会话和卷 | `botmux` |
-| `botmux:instanceTypes` | AgentCore 实例规格 | `["m7g.large"]` |
-| `botmux:workspaceGiB` | 每个话题的卷大小 | `30` |
-| `botmux:instanceIdleSeconds` | 实例空闲多久后停止 | `1800` |
-| `botmux:sessionIdleSeconds` | 会话空闲多久后结束 | `1800` |
-| `botmux:model` | 默认模型 | `global.anthropic.claude-sonnet-5-5` |
-| `botmux:retentionDays` | `/close` 后卷的保留天数 | `7` |
-| `botmux:staleDays` | 未关闭的会话多少天没消息后告警 | `14` |
-| `botmux:logRetentionDays` | 日志保留天数 | `30` |
-| `botmux:githubPatProviderArn` / `botmux:githubPatSecretArn` | 读写 PAT | |
-| `botmux:githubReadOnlyProviderArn` / `botmux:githubReadOnlySecretArn` | 只读 PAT | |
-| `botmux:githubTargetEnabled` | 是否创建 Gateway 的 GitHub 目标 | `true` |
-| `botmux:codexEnabled` | 是否部署 Codex 的 runtime | `true` |
-| `botmux:codexModel` / `botmux:codexModelRegion` | Codex 的默认模型和调用区域 | `openai.gpt-6.1-sol` / `us-east-1` |
-| `botmux:imageWithGradle` | 镜像里是否预装 Gradle 8（约 130 MB） | `false` |
-| `botmux:microvmAgents` | 哪些 CLI 再加一个 microVM runtime，例如 `["claude"]`。见[用 microVM 跑短任务](#用-microvm-跑短任务可选) | `[]` |
-| `botmux:claudeModelBackend` / `botmux:codexModelBackend` | 客户自己的模型后端，`null` 表示用 Bedrock。见[使用自己的模型后端](#使用自己的模型后端可选) | `null` |
-| `botmux:hostEnabled` | 是否创建 botmux 主机 | `true` |
-| `botmux:hostInstanceType` / `botmux:hostVolumeGiB` | botmux 主机的规格和根卷大小 | `t4g.large` / `30` |
-| `botmux:botmuxVersion` | 主机上安装的 botmux 版本，留空表示最新版 | `""` |
-
-- **`githubTargetEnabled`**：Gateway 创建 GitHub 目标时，会立刻用 PAT 列出 GitHub 的工具；如果 PAT 还是占位值，创建会失败。这种情况下可以先设为 `false` 部署，换成真实 token 后再改回 `true`。
-- **同一个账号和区域里部署第二套**：换一个 `botmux:namePrefix`，并用 `-c botmux:stackName=<另一个栈名>` 指定另一个栈名（默认是 `BotmuxAgentCore`），例如 `npx cdk deploy -c botmux:namePrefix=team2 -c botmux:stackName=BotmuxAgentCoreTeam2`。`namePrefix` 保持 `botmux` 时，所有资源名都和之前完全一样。
-- ⚠️ **`instanceTypes`、`workspaceGiB`、`instanceIdleSeconds` 只能在创建时设置。** 修改其中任何一个都会替换 capacity provider，并**删除所有话题的实例和卷**。
-
-### 3. 部署
-
-```bash
-(cd provider && npm ci) && (cd reaper && npm ci) && (cd infra/cdk && npm ci)
-cd infra/cdk
-npx cdk bootstrap aws://<account>/<region>       # 每个账号和区域只需要做一次
-npx cdk deploy BotmuxAgentCore --outputs-file outputs.json
-```
-
-首次部署要创建 VPC、构建镜像、启动 botmux 主机，耗时较长。部署输出里有后面要用的值：
-
-| 输出 | 用途 |
-|---|---|
-| `BotmuxHostConnect` | 登录 botmux 主机的命令 |
-| `BotmuxHostInstanceId` | botmux 主机的实例 ID |
-| `HostTransferBucketName` | 往主机上传文件用的 S3 桶 |
-| `RuntimeArn`、`CapacityProviderId`、`LedgerTable` | bot 配置里的环境变量。主机上的配置片段已经填好了这三个值 |
-| `GatewayUrl`、`RegistryId`、`ProviderRoleArn` | 排查问题和发布技能时用 |
-
-### 4. 登录 botmux 主机，完成 botmux 初始配置
+### 2. 登录 botmux 主机，完成 botmux 初始配置
 
 ```bash
 # 本机：登录主机（命令就是部署输出里的 BotmuxHostConnect）
@@ -304,7 +233,7 @@ botmux status
 
 主机上的 provider 直接用实例角色访问 AgentCore，**不需要配置 AWS 密钥**。
 
-### 5. 更新 provider、上传文件（按需）
+### 3. 更新 provider、上传文件（按需）
 
 **provider 和主机脚本不需要手工上传**：每次执行 `cdk deploy`，CDK 都会把**你执行部署时这份本地代码**里的 `provider/` 和 `host/` 目录，自动同步到中转桶的 `provider/` 和 `host/` 下。本地没有提交的改动也会一起同步。主机首次启动时从中转桶安装。
 
@@ -330,7 +259,7 @@ update.sh && botmux restart
 
 > **删除整个栈时**：要先关闭 botmux 主机的终止保护（`aws ec2 modify-instance-attribute --instance-id <BotmuxHostInstanceId> --no-disable-api-termination`），否则 `cdk destroy` 会失败。回收记录表和 KMS 密钥设置为删除栈时保留，需要的话要手动删除。
 
-### 6. 访问 Dashboard 和 Web 终端
+### 4. 访问 Dashboard 和 Web 终端
 
 主机没有入站端口，要用 SSM 端口转发访问：
 
@@ -344,7 +273,7 @@ aws ssm start-session --region ap-northeast-1 --target <BotmuxHostInstanceId> \
 
 Web 终端也一样：转发卡片链接里的端口，再把链接里的主机地址换成 `localhost`。
 
-### 7. 发布技能（可选）
+### 5. 发布技能（可选）
 
 ```bash
 .venv/bin/python infra/registry/publish_skill.py examples/skills/github-pr-via-gateway/SKILL.md
@@ -421,6 +350,95 @@ Registry ID 默认从 `infra/cdk/outputs.json` 读取。同名技能已经存在
 3. 在本机按 [`examples/bots.json.example`](examples/bots.json.example) 配置 bot，`cliPathOverride` 指向本仓库 `provider/bin/botmux-agentcore-runner.mjs` 的绝对路径。
 
 provider 会使用本机的默认 AWS 凭证。如果要用最小权限，可以配置一个 assume 部署输出 `ProviderRoleArn` 的 profile，再在 bot 的 `env` 里设置 `AWS_PROFILE`。
+
+## 部署参考
+
+### 部署参数
+
+部署向导会逐项询问这些参数，也可以直接修改 `infra/cdk/cdk.json` 的 `context`。
+
+| 键 | 含义 | 默认值 |
+|---|---|---|
+| `botmux:account` / `botmux:region` | 部署目标 | `ap-northeast-1` |
+| `botmux:namePrefix` | 所有固定资源名的前缀（runtime、capacity provider、Gateway、Registry、日志组、ECR 仓库、实例角色），1–6 个小写字母或数字。**部署之后不要再改**：改了会替换 runtime 和 capacity provider，删除所有会话和卷 | `botmux` |
+| `botmux:instanceTypes` | AgentCore 实例规格 | `["m7g.large"]` |
+| `botmux:workspaceGiB` | 每个话题的卷大小 | `30` |
+| `botmux:instanceIdleSeconds` | 实例空闲多久后停止 | `1800` |
+| `botmux:sessionIdleSeconds` | 会话空闲多久后结束 | `1800` |
+| `botmux:model` | 默认模型 | `global.anthropic.claude-sonnet-5-5` |
+| `botmux:retentionDays` | `/close` 后卷的保留天数 | `7` |
+| `botmux:staleDays` | 未关闭的会话多少天没消息后告警 | `14` |
+| `botmux:logRetentionDays` | 日志保留天数 | `30` |
+| `botmux:githubPatProviderArn` / `botmux:githubPatSecretArn` | 读写 PAT | |
+| `botmux:githubReadOnlyProviderArn` / `botmux:githubReadOnlySecretArn` | 只读 PAT | |
+| `botmux:githubTargetEnabled` | 是否创建 Gateway 的 GitHub 目标 | `true` |
+| `botmux:codexEnabled` | 是否部署 Codex 的 runtime | `true` |
+| `botmux:codexModel` / `botmux:codexModelRegion` | Codex 的默认模型和调用区域 | `openai.gpt-6.1-sol` / `us-east-1` |
+| `botmux:imageWithGradle` | 镜像里是否预装 Gradle 8（约 130 MB） | `false` |
+| `botmux:microvmAgents` | 哪些 CLI 再加一个 microVM runtime，例如 `["claude"]`。见[用 microVM 跑短任务](#用-microvm-跑短任务可选) | `[]` |
+| `botmux:claudeModelBackend` / `botmux:codexModelBackend` | 客户自己的模型后端，`null` 表示用 Bedrock。见[使用自己的模型后端](#使用自己的模型后端可选) | `null` |
+| `botmux:hostEnabled` | 是否创建 botmux 主机 | `true` |
+| `botmux:hostInstanceType` / `botmux:hostVolumeGiB` | botmux 主机的规格和根卷大小 | `t4g.large` / `30` |
+| `botmux:botmuxVersion` | 主机上安装的 botmux 版本，留空表示最新版 | `""` |
+
+- **`githubTargetEnabled`**：Gateway 创建 GitHub 目标时，会立刻用 PAT 列出 GitHub 的工具；如果 PAT 还是占位值，创建会失败。这种情况下可以先设为 `false` 部署，换成真实 token 后再改回 `true`。
+- **同一个账号和区域里部署第二套**：换一个 `botmux:namePrefix`，并用 `-c botmux:stackName=<另一个栈名>` 指定另一个栈名（默认是 `BotmuxAgentCore`），例如 `npx cdk deploy -c botmux:namePrefix=team2 -c botmux:stackName=BotmuxAgentCoreTeam2`。`namePrefix` 保持 `botmux` 时，所有资源名都和之前完全一样。
+- ⚠️ **`instanceTypes`、`workspaceGiB`、`instanceIdleSeconds` 只能在创建时设置。** 修改其中任何一个都会替换 capacity provider，并**删除所有话题的实例和卷**。
+
+### 手工部署
+
+不用向导时，按下面三步操作。
+
+**1. 在 AgentCore Identity 里创建两份 GitHub PAT。**
+
+| 名称 | 权限 | 给谁用 |
+|---|---|---|
+| `botmux-github-pat` | 读写 | Gateway（GitHub MCP） |
+| `botmux-github-readonly` | 只读 | 容器里的 git |
+
+在自己的终端里执行。用 `read -s` 输入 token，它不会出现在命令历史里：
+
+```bash
+read -s GH_PAT && aws bedrock-agentcore-control create-api-key-credential-provider \
+  --name botmux-github-pat --api-key "$GH_PAT" --region ap-northeast-1 && unset GH_PAT
+read -s GH_PAT && aws bedrock-agentcore-control create-api-key-credential-provider \
+  --name botmux-github-readonly --api-key "$GH_PAT" --region ap-northeast-1 && unset GH_PAT
+```
+
+把返回结果里的 `credentialProviderArn` 和 `apiKeySecretArn` 填进下一步的 `cdk.json`。以后要换 token，把命令里的 `create-` 换成 `update-` 即可，不用重新部署。
+
+**2. 修改 `cdk.json`。**
+
+仓库里的 `cdk.json` 填的是示例账号的值，至少要改这几项：
+- `botmux:account`；
+- 四个 GitHub PAT 的 ARN，换成第 1 步返回的值。
+
+`cdk.context.json` 里是 CDK 查询结果的缓存，比如可用区和 botmux 主机的 AMI。缓存按账号和区域分开记录，首次部署时会自动加上你账号的条目，不用手工改，但要把它提交进版本库（见部署第 3 步）。
+
+**3. 部署。**
+
+```bash
+(cd provider && npm ci) && (cd reaper && npm ci) && (cd infra/cdk && npm ci)
+cd infra/cdk
+npx cdk bootstrap aws://<account>/<region>       # 每个账号和区域只需要做一次
+npx cdk deploy BotmuxAgentCore --outputs-file outputs.json
+```
+
+### 部署输出
+
+部署结果写在 `infra/cdk/outputs.json` 里：
+
+| 输出 | 用途 |
+|---|---|
+| `BotmuxHostConnect` | 登录 botmux 主机的命令 |
+| `BotmuxHostInstanceId` | botmux 主机的实例 ID |
+| `HostTransferBucketName` | 往主机上传文件用的 S3 桶 |
+| `RuntimeArn`、`CapacityProviderId`、`LedgerTable` | bot 配置里的环境变量。主机上的配置片段已经填好了这三个值 |
+| `GatewayUrl`、`RegistryId`、`ProviderRoleArn` | 排查问题和发布技能时用 |
+
+### 更换 GitHub token
+
+向导生成的 token 默认 90 天过期。到期前重新运行 `python3 deploy.py`，在"沿用现有 token"处选 `n`，粘贴新 token 即可，不用重新部署。
 
 ## bot 配置参考
 
@@ -507,7 +525,7 @@ E2E_SCENARIO=steer E2E_FULL=1 node test/e2e-agentcore.mjs
 
 | 现象 | 原因和处理 |
 |---|---|
-| 飞书里报"无法启动 Remote Runner：找不到可执行文件「botmux-remote-runner」" | 这个 bot 只有 `"cliId": "remote-runner"`，缺少 `cliPathOverride` 等配置。运行 `configure-bot.sh --agent claude`（或 `codex`），见部署第 4 步的第 2 步 |
+| 飞书里报"无法启动 Remote Runner：找不到可执行文件「botmux-remote-runner」" | 这个 bot 只有 `"cliId": "remote-runner"`，缺少 `cliPathOverride` 等配置。运行 `configure-bot.sh --agent claude`（或 `codex`），见部署第 2 步的第 2 步 |
 | 飞书里报"找不到可执行文件「/opt/botmux-agentcore/provider/bin/botmux-agentcore-runner.mjs」"，日志里是 `EACCES` | provider 入口文件没有执行权限（从 S3 同步下来的文件不带执行权限）。运行 `update.sh` 或 `configure-bot.sh --agent ...` 会自动补上；手工修复用 `chmod +x` 这个文件 |
 | 第一次失败的会话一直处于 active | 那个会话的 provider 从没启动成功，botmux 关不掉它。修好之后在那个话题里发 `/close` |
 | 第一条消息很久没有输出 | 正常情况是冷启动 55–100 秒。超过 5 分钟（`handshakeTimeoutMs`）会报超时，到 `~/.botmux/logs/` 下的 daemon 日志里找 `[agentcore-runner]` 开头的行（provider 的诊断输出） |
