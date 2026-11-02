@@ -371,6 +371,19 @@ CLI ──(占位 key)──▶ 127.0.0.1:8765 代理 ──(真实 key)──�
 - **安全边界**：key 不出现在 CDK 配置、CloudFormation 模板、runtime 环境变量、磁盘和 CLI 的环境里。模型运行的命令可以通过这个本地代理调用后端，但拿不到 key，用量要靠后端自己限额。
 - **部署时校验**：类型不匹配时部署直接报错（Claude Code 必须是 `anthropic`，Codex 必须是 `openai-responses`）。驱动启动时也会再检查一次。
 
+
+**运维要点**：
+- agent 运行的命令拿不到 key，但能通过本地代理调用后端，所以要在后端设置限额。后端在公网上时，最好再用 PrivateLink 或 VPC 对等连接限制访问来源。
+- 环境变量和 Codex 的配置在会话启动时确定：改了后端配置，只有新会话生效。删掉某个后端的 Identity 凭证后，还在用它的旧会话会因为取不到 key 而失败，需要 `/close`。
+
+**验证一个会话走的是哪个后端**：让 agent 运行下面的命令，不要问模型（它只能按模型名猜）。
+
+| CLI | 命令 | 走自己的后端时会看到 |
+|---|---|---|
+| Claude Code | `env \| grep -E "ANTHROPIC_BASE_URL\|ANTHROPIC_API_KEY\|CLAUDE_CODE_USE_BEDROCK\|BOTMUX_MODEL_BACKEND"` | `ANTHROPIC_BASE_URL=http://127.0.0.1:8765`、`ANTHROPIC_API_KEY=botmux-model-proxy`、`CLAUDE_CODE_USE_BEDROCK=0`、`BOTMUX_MODEL_BACKEND_URL=<你的后端>` |
+| Codex | `grep -E '^model\|base_url\|env_key' $CODEX_HOME/config.toml; env \| grep BOTMUX_MODEL` | `model_provider = "botmux-backend"`、`base_url = "http://127.0.0.1:8765"`、`BOTMUX_MODEL_BACKEND_URL=<你的后端>` |
+
+**实测**（2026-11-02）：接一个同时提供 Anthropic Messages 和 OpenAI Responses 接口的外部网关，Claude Code 和 Codex 都能正常对话、执行命令、上报用量；真实 key 不在 runtime 环境变量、CloudFormation 模板和 `cdk.out` 里，agent 只看得到占位 key（端到端测试的 `keycheck` 场景）。
 ## 4. 基础设施
 
 一个 CDK 栈 `BotmuxAgentCore`（`infra/cdk/lib/stack.mjs`）。栈名可以用 `botmux:stackName` 修改。

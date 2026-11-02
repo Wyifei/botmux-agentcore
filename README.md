@@ -354,16 +354,16 @@ Registry ID 默认从 `infra/cdk/outputs.json` 读取。同名技能已经存在
 
 ### 使用自己的模型后端（可选）
 
-默认情况下，两种 CLI 都用 runtime 的 IAM 角色调用 Bedrock。如果要改用客户自己的模型服务（一个 URL 加一个访问 key），按下面三步配置：
+默认用 Bedrock。要改用自己的模型服务（一个 URL 加一个 key）：
 
-1. **把 key 存进 AgentCore Identity**。和 GitHub PAT 的做法一样，在自己的终端里用 `read -s` 输入：
+1. **把 key 存进 AgentCore Identity**：
 
    ```bash
    read -s LLM_KEY && aws bedrock-agentcore-control create-api-key-credential-provider \
      --name customer-llm-key --api-key "$LLM_KEY" --region ap-northeast-1 && unset LLM_KEY
    ```
 
-2. **在 `cdk.json` 里填后端信息**，每种 CLI 单独配置：
+2. **在 `cdk.json` 里填后端**，每种 CLI 单独配置，并把 `botmux:model` / `botmux:codexModel` 改成后端认识的模型名：
 
    ```json
    "botmux:claudeModelBackend": {
@@ -382,34 +382,15 @@ Registry ID 默认从 `infra/cdk/outputs.json` 读取。同名技能已经存在
 
    | 字段 | 说明 |
    |---|---|
-   | `kind` | Claude Code 只支持 `anthropic`（Anthropic Messages 兼容），Codex 只支持 `openai-responses`（OpenAI Responses 兼容）。填错时部署会直接报错 |
-   | `url` | 后端地址，CLI 请求的路径会接在它后面：Claude Code 请求 `/v1/messages`，所以 `url` 不带 `/v1`；Codex 请求 `/responses`，所以 `url` 要带上 `/v1` 这类前缀 |
-   | `authHeader` / `authPrefix`（可选） | key 放在哪个请求头。默认 `anthropic` 用 `x-api-key`，`openai-responses` 用 `Authorization: Bearer <key>` |
-
-   同时把 `botmux:model` / `botmux:codexModel` 改成后端认识的模型名。
+   | `kind` | Claude Code 用 `anthropic`（Anthropic Messages 兼容），Codex 用 `openai-responses`（OpenAI Responses 兼容） |
+   | `url` | 后端地址。Claude Code 不带 `/v1`，Codex 要带 `/v1` 这类前缀 |
+   | `authHeader` / `authPrefix` | 可选，key 放在哪个请求头。默认分别是 `x-api-key` 和 `Authorization: Bearer` |
 
 3. **重新部署**：`cdk deploy`。
 
-**key 是怎么保护的**：
-- key 只存在 AgentCore Identity 里，不出现在 `cdk.json`、CloudFormation 模板或 runtime 的环境变量中。
-- 容器服务在每轮用到时才从 Identity 取 key，只保存在服务进程的内存里，最多缓存 5 分钟。
-- CLI 连的是容器内的本地代理 `http://127.0.0.1:8765`，手里只有一个占位 key；代理转发请求时才换成真实 key。
-- 代理只替换凭证请求头，请求体、路径和其他请求头（包括 `anthropic-beta` 这类 beta 头）都原样转发，流式响应也原样回传，所以 CLI 升级不会因为代理而出错。
-
-**做不到的**：模型在容器里运行的命令也能访问这个本地代理。它们拿不到 key，但可以用这个后端调用模型，所以要在后端那边设置限额。如果后端在公网上，最好再通过 VPC（PrivateLink 或对等连接）限制访问来源。
-
-**改了后端配置，只有新会话会生效**。容器的环境变量和 Codex 的配置在会话启动时就确定了，已经在运行的话题会继续用旧的配置，直到 `/close` 后开新话题。同理，删掉某个后端的 Identity 凭证后，仍在用这个后端的旧会话会因为取不到 key 而失败，也要 `/close`。
-
-**验证一个会话是不是走了自己的后端**：在新话题里让 agent 运行下面的命令。不要问模型"你通过什么访问模型"：它只能根据模型名去猜，而走自己的后端时模型名可能和 Bedrock 的完全一样。
-
-| CLI | 命令 | 走自己的后端时会看到 |
-|---|---|---|
-| Claude Code | `env \| grep -E "ANTHROPIC_BASE_URL\|ANTHROPIC_API_KEY\|CLAUDE_CODE_USE_BEDROCK\|BOTMUX_MODEL_BACKEND"` | `ANTHROPIC_BASE_URL=http://127.0.0.1:8765`、`ANTHROPIC_API_KEY=botmux-model-proxy`（占位 key）、`CLAUDE_CODE_USE_BEDROCK=0`、`BOTMUX_MODEL_BACKEND_URL=<你的后端>` |
-| Codex | `grep -E '^model\|base_url\|env_key' $CODEX_HOME/config.toml; env \| grep BOTMUX_MODEL` | `model_provider = "botmux-backend"`、`base_url = "http://127.0.0.1:8765"`、`BOTMUX_MODEL_BACKEND_URL=<你的后端>`、`BOTMUX_MODEL_PROXY_KEY=botmux-model-proxy` |
-
-两种情况下 agent 看到的都只是占位 key `botmux-model-proxy`，真实 key 只在容器服务进程的内存里。
-
-**已验证**：2026-11-02 用一个同时提供 Anthropic Messages 和 OpenAI Responses 接口的外部网关实测过，Claude Code 和 Codex 都能正常对话、执行命令、上报用量。真实 key 没有出现在 runtime 环境变量、CloudFormation 模板和 `cdk.out` 中，agent 运行的命令也只能看到占位 key（端到端测试的 `keycheck` 场景）。
+说明：
+- key 只保存在 Identity 里，agent 看不到它（原理见[技术设计 §3.11](docs/technical-design.md#311-客户自己的模型后端模型代理)）。但 agent 能通过容器里的代理调用这个后端，请在后端设置用量上限。
+- 新配置只对新会话生效，已有的话题要 `/close` 后重新开始。
 
 ### 用 microVM 跑短任务（可选）
 
