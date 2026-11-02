@@ -1,45 +1,87 @@
 # Build from containers/:  docker build --platform linux/arm64 -f codex/Dockerfile -t <repo>:<tag> .
-FROM public.ecr.aws/docker/library/python:3.12-slim-bookworm
+#
+# Multi-stage: downloads, the JDK and the Python environments are prepared in
+# throwaway stages; the final image gets only their results, not curl
+# leftovers, archives, compilers or pip caches. The toolchain stanzas are the
+# same in claude-code/Dockerfile; keep them in step.
+ARG PYTHON_IMAGE=public.ecr.aws/docker/library/python:3.12-slim-bookworm
+ARG JDK_IMAGE=public.ecr.aws/docker/library/eclipse-temurin:8-jdk-jammy
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends git ca-certificates curl ripgrep \
-    && rm -rf /var/lib/apt/lists/*
-
-# Collector for the CLI's native metrics (Coding Agent Insights), pinned.
+# ── downloads (pinned, checksummed) ───────────────────────────────────────
+FROM ${PYTHON_IMAGE} AS fetch
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates unzip
+WORKDIR /out
+# Collector for the CLI's native metrics (Coding Agent Insights).
 ARG OTELCOL_VERSION=0.116.1
 RUN curl -fsSL -o /tmp/otelcol.tar.gz \
       "https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v${OTELCOL_VERSION}/otelcol-contrib_${OTELCOL_VERSION}_linux_arm64.tar.gz" \
-    && tar -xzf /tmp/otelcol.tar.gz -C /usr/local/bin otelcol-contrib \
-    && rm /tmp/otelcol.tar.gz
-
-# Codex CLI (static musl build), pinned and checksummed.
+    && tar -xzf /tmp/otelcol.tar.gz -C /out otelcol-contrib
+# Maven 3.9 runs on Java 8.
+ARG MAVEN_VERSION=3.9.11
+ARG MAVEN_SHA512=bcfe4fe305c962ace56ac7b5fc7a08b87d5abd8b7e89027ab251069faebee516b0ded8961445d6d91ec1985dfe30f8153268843c89aa392733d1a3ec956c9978
+RUN curl -fsSL -o /tmp/maven.tar.gz \
+      "https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz" \
+    && echo "${MAVEN_SHA512}  /tmp/maven.tar.gz" | sha512sum -c - \
+    && mkdir /out/maven && tar -xzf /tmp/maven.tar.gz -C /out/maven --strip-components=1
+# Gradle 8.x (Gradle 9 needs Java 17 to run), optional: it is the largest
+# layer (~130 MB compressed), and projects with ./gradlew download their own
+# version into GRADLE_USER_HOME anyway. WITH_GRADLE=true (cdk.json
+# botmux:imageWithGradle) installs it; otherwise /opt/gradle stays empty.
+ARG WITH_GRADLE=false
+ARG GRADLE_VERSION=8.14.3
+ARG GRADLE_SHA256=bd71102213493060956ec229d946beee57158dbd89d0e62b91bca0fa2c5f3531
+RUN mkdir -p /out/gradle && if [ "$WITH_GRADLE" = "true" ]; then \
+      curl -fsSL -o /tmp/gradle.zip "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip" \
+      && echo "${GRADLE_SHA256}  /tmp/gradle.zip" | sha256sum -c - \
+      && unzip -q /tmp/gradle.zip -d /tmp && cp -a /tmp/gradle-${GRADLE_VERSION}/. /out/gradle/; \
+    fi
+# Codex CLI (static musl build).
 ARG CODEX_VERSION=0.166.0
 ARG CODEX_SHA256=94eb707605ec2646b2e05b7edf7c4e7b3ccf02b16237c34ae9beb8cfb7f810a9
 RUN curl -fsSL -o /tmp/codex.tar.gz \
       "https://github.com/openai/codex/releases/download/rust-v${CODEX_VERSION}/codex-aarch64-unknown-linux-musl.tar.gz" \
     && echo "${CODEX_SHA256}  /tmp/codex.tar.gz" | sha256sum -c - \
     && mkdir /tmp/codex && tar -xzf /tmp/codex.tar.gz -C /tmp/codex \
-    && install -m 755 "$(find /tmp/codex -type f -name 'codex*' | head -1)" /usr/local/bin/codex \
-    && rm -rf /tmp/codex /tmp/codex.tar.gz \
-    && codex --version
+    && install -m 755 "$(find /tmp/codex -type f -name 'codex*' | head -1)" /out/codex
 
+# ── JDK 8 (Debian 12 has no OpenJDK 8 package) ───────────────────────────
+FROM ${JDK_IMAGE} AS jdk
+# Sources, demos and man pages are not needed to build or run code.
+RUN rm -rf /opt/java/openjdk/src.zip /opt/java/openjdk/sample /opt/java/openjdk/demo /opt/java/openjdk/man
+
+# ── Python environments ──────────────────────────────────────────────────
+FROM ${PYTHON_IMAGE} AS python
+# The service and its dependencies.
+COPY codex/requirements.txt /tmp/requirements.txt
+RUN python -m venv /opt/app-venv \
+    && /opt/app-venv/bin/pip install --no-cache-dir --timeout 60 --retries 5 -r /tmp/requirements.txt
 # SigV4 stdio proxy to the AgentCore Gateway, in its own venv so the
 # service's ADOT auto-instrumentation and dependency pins never reach it.
 RUN python -m venv /opt/mcp-proxy && /opt/mcp-proxy/bin/pip install --no-cache-dir mcp-proxy-for-aws==1.7.0
 
-WORKDIR /app
-COPY codex/requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir --timeout 60 --retries 5 -r /app/requirements.txt
+# ── runtime ──────────────────────────────────────────────────────────────
+FROM ${PYTHON_IMAGE}
+# Tools a coding agent uses on a typical (Java) repository. No compiler
+# toolchain (gcc): add build-essential here if a project needs native builds.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+         git ca-certificates curl wget ripgrep jq unzip zip make procps less \
+    && rm -rf /var/lib/apt/lists/*
 
-COPY common/botmux_container /app/botmux_container
-COPY common/otel-collector-config.yaml common/entrypoint.sh /app/
-COPY common/bin/botmux common/bin/mcp-proxy-lenient common/bin/git-credential-botmux /usr/local/bin/
-COPY codex/app.py codex/codex_driver.py /app/
-# Plain `git clone/fetch/pull` against github.com get a read-only token.
-RUN chmod +x /app/entrypoint.sh /usr/local/bin/botmux /usr/local/bin/git-credential-botmux \
-    && git config --system credential.https://github.com.helper botmux
+COPY --from=jdk /opt/java/openjdk /opt/java/openjdk
+COPY --from=fetch /out/maven /opt/maven
+COPY --from=fetch /out/gradle /opt/gradle
+COPY --from=fetch /out/otelcol-contrib /usr/local/bin/otelcol-contrib
+COPY --from=fetch /out/codex /usr/local/bin/codex
+COPY --from=python /opt/app-venv /opt/app-venv
+COPY --from=python /opt/mcp-proxy /opt/mcp-proxy
 
-ENV BOTMUX_WORKSPACE=/mnt/workspace \
+ENV PATH=/opt/app-venv/bin:/opt/java/openjdk/bin:/opt/maven/bin:/opt/gradle/bin:$PATH \
+    JAVA_HOME=/opt/java/openjdk \
+    MAVEN_HOME=/opt/maven \
+    MAVEN_OPTS="-Dmaven.repo.local=/mnt/workspace/.m2/repository" \
+    GRADLE_USER_HOME=/mnt/workspace/.gradle \
+    BOTMUX_WORKSPACE=/mnt/workspace \
     CODEX_HOME=/mnt/workspace/.codex \
     BOTMUX_CODEX_CLI_VERSION=0.166.0 \
     HOME=/root \
@@ -49,11 +91,25 @@ ENV BOTMUX_WORKSPACE=/mnt/workspace \
     DOCKER_CONTAINER=1 \
     OTEL_PYTHON_STARLETTE_EXCLUDED_URLS=invocations,ping \
     OTEL_BAGGAGE_SPAN_ATTRIBUTE_KEYS=user.id,botmux.turn_id
+# Maven's local repository and Gradle's caches live on the session volume, so
+# dependencies survive instance restarts instead of being downloaded again.
 # DOCKER_CONTAINER makes BedrockAgentCoreApp bind 0.0.0.0 even where /.dockerenv is absent.
 # Codex runs with --dangerously-bypass-approvals-and-sandbox: on AgentCore
 # Instances the session's EC2 instance is the isolation boundary.
-# No HTTP server spans: each turn is traced from its own root span
-# (botmux_container/turn_trace.py).
+# No HTTP server spans: the provider polls /invocations every second, so each
+# turn is traced from its own root span instead (botmux_container/turn_trace.py).
+
+WORKDIR /app
+COPY common/botmux_container /app/botmux_container
+COPY common/otel-collector-config.yaml common/entrypoint.sh /app/
+COPY common/bin/botmux common/bin/mcp-proxy-lenient common/bin/git-credential-botmux /usr/local/bin/
+COPY codex/app.py codex/codex_driver.py /app/
+# Plain `git clone/fetch/pull` against github.com get a read-only token.
+RUN chmod +x /app/entrypoint.sh /usr/local/bin/botmux /usr/local/bin/git-credential-botmux \
+    && git config --system credential.https://github.com.helper botmux \
+    && printf '%s\n' '# Login shells (bash -l, which Codex uses) reset PATH in /etc/profile.' \
+         'export PATH=/opt/java/openjdk/bin:/opt/maven/bin:/opt/gradle/bin:$PATH' > /etc/profile.d/botmux-toolchain.sh \
+    && java -version && mvn -v && bash -lc 'java -version && mvn -v' >/dev/null && codex --version
 
 EXPOSE 8080
 ENTRYPOINT ["/app/entrypoint.sh"]

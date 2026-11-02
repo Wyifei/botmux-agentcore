@@ -82,6 +82,12 @@ if (process.env.E2E_SCENARIO === 'repo') {
   await turn('turn-1', 'Answer briefly. 1) Run `git clone https://github.com/Wyifei/2048-JAVA.git /mnt/workspace/extra/2048` '
     + 'and report whether it succeeded and the top-level files. 2) In that clone, create a branch e2e-push-probe and run '
     + '`git push origin e2e-push-probe`; report the exact error line (it is expected to fail). Do not print any token.');
+} else if (process.env.E2E_SCENARIO === 'java') {
+  // The image's Java toolchain: JDK 8 + Maven, dependencies from Maven Central.
+  const final = await turn('turn-1', 'In /mnt/workspace/java-e2e create a minimal Maven project for Java 8 '
+    + '(maven.compiler.source/target 1.8) with one class and one passing JUnit 4 test, then run `mvn -q test`. '
+    + 'Reply with the outputs of `java -version` and `mvn -v` (first line each) and whether the tests passed.');
+  if (!/1\.8/.test(final.content)) throw new Error('JDK 8 not reported');
 } else if (process.env.E2E_SCENARIO === 'steer') {
   // Type-ahead through the terminal while the turn runs, as botmux's Web terminal would.
   const generation = ready.state.generation;

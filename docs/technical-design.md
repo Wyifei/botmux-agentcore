@@ -159,15 +159,26 @@ provider 用宿主机的默认凭证链（`@aws-sdk/credential-provider-node`）
 
 ### 3.1 镜像
 
-`containers/claude-code/Dockerfile`，arm64，基础镜像 `python:3.12-slim-bookworm`：
+`containers/claude-code/Dockerfile`，arm64，基础镜像 `python:3.12-slim-bookworm`，用多阶段构建：
+
+| 阶段 | 做什么 | 进入最终镜像的部分 |
+|---|---|---|
+| `fetch` | 下载固定版本、校验过校验和的 otelcol、Maven 3.9、可选的 Gradle 8（构建参数 `WITH_GRADLE`，对应 `botmux:imageWithGradle`），Codex 镜像还有 Codex 二进制 | 解压后的程序本身；curl、压缩包、unzip 都不进去 |
+| `jdk` | 从 `eclipse-temurin:8-jdk-jammy` 取 JDK 8（Debian 12 没有 OpenJDK 8 的软件包），删掉 `src.zip`、示例和手册页 | `/opt/java/openjdk` |
+| `python` | 两个虚拟环境：服务及其依赖（`/opt/app-venv`），以及 MCP 代理 `mcp-proxy-for-aws`（`/opt/mcp-proxy`，和服务的依赖、ADOT 插桩隔开） | 两个虚拟环境，不含 pip 缓存 |
+| 最终镜像 | 只装运行时用的系统包：git、ripgrep、jq、curl、wget、zip/unzip、make、procps、less | — |
+
+基础镜像（`PYTHON_IMAGE`、`JDK_IMAGE`）都取自 ECR Public，避免 CodeBuild 拉 Docker Hub 时被限流。两个 Dockerfile 的工具链部分完全相同，修改时要同步。
 
 | 组成 | 用途 |
 |---|---|
-| `git`、`ripgrep`、`curl` | CLI 常用工具 |
-| `otelcol-contrib`（固定版本） | 接收 CLI 自带的 OTLP metrics，签名后发到 CloudWatch |
-| `/opt/mcp-proxy` 里的 `mcp-proxy-for-aws` | 以 SigV4 连接 AgentCore Gateway；单独的 venv，不受服务的依赖和 ADOT 插桩影响 |
-| `claude-agent-sdk`（内置 Claude Code CLI）、`bedrock-agentcore`、`openinference-instrumentation-claude-agent-sdk`、`aws-opentelemetry-distro` | 驱动 CLI、AgentCore 入口、trace |
+| JDK 8、Maven、可选的 Gradle | Java 开发。`MAVEN_OPTS=-Dmaven.repo.local=/mnt/workspace/.m2/repository`，`GRADLE_USER_HOME=/mnt/workspace/.gradle`，依赖缓存在持久卷上。Gradle 选 8.x，因为 Gradle 9 要 Java 17 才能运行。Gradle 默认不装：实测它是最大的一层（压缩后 131 MB，JDK 8 是 51 MB、Maven 是 9 MB），而用 `./gradlew` 的项目会自己下载对应的版本 |
+| `otelcol-contrib` | 接收 CLI 自带的 OTLP metrics，签名后发到 CloudWatch |
+| `/opt/mcp-proxy` 里的 `mcp-proxy-for-aws` | 以 SigV4 连接 AgentCore Gateway |
+| `claude-agent-sdk`（内置 Claude Code CLI）、`bedrock-agentcore`、`openinference-instrumentation-claude-agent-sdk`、`aws-opentelemetry-distro`、`httpx` | 驱动 CLI、AgentCore 入口、trace、模型代理 |
 | `/usr/local/bin/botmux`、`git-credential-botmux`、`mcp-proxy-lenient` | 见 3.6–3.8 |
+
+**有意没装的**：C 编译器（gcc 系列体积大，Java 开发用不到）、数据库客户端、Node.js、Docker（Testcontainers 这类依赖 Docker 的测试在 AgentCore 实例里跑不了）。需要时加到最终镜像的 `apt-get install` 里。
 
 主要环境变量：
 

@@ -106,6 +106,8 @@ export class BotmuxAgentCoreStack extends Stack {
     });
     const imageRepo = new ContainerRepository(this, 'ClaudeCodeImageRepo', { projectName: 'botmux', name: 'claude-code' });
     const imageBuildProject = ContainerBuildProject.getOrCreate(this);
+    // Optional toolchain parts shared by every agent image.
+    const imageBuildArgs = c.imageWithGradle ? { WITH_GRADLE: 'true' } : undefined;
     imageBuildProject.grantPushTo(imageRepo.repository);
     imageSource.grantRead(imageBuildProject.role);
     const image = new ContainerImageBuilder(this, 'ClaudeCodeImage', {
@@ -113,6 +115,7 @@ export class BotmuxAgentCoreStack extends Stack {
       sourceAsset: { asset: imageSource },
       repository: imageRepo,
       dockerfile: 'claude-code/Dockerfile',
+      buildArgs: imageBuildArgs,
     });
 
     // ── telemetry ────────────────────────────────────────────────────────
@@ -407,6 +410,7 @@ export class BotmuxAgentCoreStack extends Stack {
         sourceAsset: { asset: codexSource },
         repository: codexRepo,
         dockerfile: 'codex/Dockerfile',
+        buildArgs: imageBuildArgs,
       });
       codexRepo.repository.grantPull(executionRole);
       codexRepo.encryptionKey.grantDecrypt(executionRole);

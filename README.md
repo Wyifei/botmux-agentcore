@@ -43,6 +43,7 @@
   - 新话题可以自动 clone 指定的 GitHub 仓库；
   - Claude 能运行 `git clone/fetch/pull`，也能通过 GitHub MCP 工具建分支、推送提交、开 PR；
   - 示例技能 [`github-pr-via-gateway`](examples/skills/github-pr-via-gateway/SKILL.md) 教它怎么做这些。
+- **开发环境**：镜像里预装了 JDK 8、Maven 3.9，以及 git、ripgrep、jq、curl、wget、zip/unzip、make。Gradle 8 默认不装，因为它要占约 130 MB，而用 Gradle 的项目一般自带 `./gradlew`；需要时把 `botmux:imageWithGradle` 设为 `true`。Maven 本地仓库（`/mnt/workspace/.m2`）和 Gradle 缓存（`/mnt/workspace/.gradle`）放在话题的卷上，实例重启后不用重新下载依赖。没有 C 编译器、数据库客户端、Node.js 和 Docker；需要的话可以加进 Dockerfile（见技术设计 §3.1），或者让 agent 装到 `/mnt/workspace/tools`，装在系统目录里的软件在实例重启后会丢失。
 - **Web 终端**：实时查看这一轮的画面；一轮进行中可以插话，也可以停止当前这一步。
 - **botmux 命令**：Claude 可以发进度消息和图片（最多 4 张）、@人、读群聊历史、管理定时任务，也可以发带图的最终回复。
 - **重启不丢结果**：botmux 或 provider 重启时，正在执行的那一轮会被接回来，结果照常回到话题里。
@@ -191,6 +192,7 @@ read -s GH_PAT && aws bedrock-agentcore-control create-api-key-credential-provid
 | `botmux:githubTargetEnabled` | 是否创建 Gateway 的 GitHub 目标 | `true` |
 | `botmux:codexEnabled` | 是否部署 Codex 的 runtime | `true` |
 | `botmux:codexModel` / `botmux:codexModelRegion` | Codex 的默认模型和调用区域 | `openai.gpt-6.1-sol` / `us-east-1` |
+| `botmux:imageWithGradle` | 镜像里是否预装 Gradle 8（约 130 MB） | `false` |
 | `botmux:claudeModelBackend` / `botmux:codexModelBackend` | 客户自己的模型后端，`null` 表示用 Bedrock。见[使用自己的模型后端](#使用自己的模型后端可选) | `null` |
 | `botmux:hostEnabled` | 是否创建 botmux 主机 | `true` |
 | `botmux:hostInstanceType` / `botmux:hostVolumeGiB` | botmux 主机的规格和根卷大小 | `t4g.large` / `30` |
@@ -467,6 +469,7 @@ E2E_SCENARIO=steer E2E_FULL=1 node test/e2e-agentcore.mjs
 | `tools` | 容器内的 `botmux send` / `history`，以及 Registry 的 MCP 工具 |
 | `repo` | 需要设置 `AGENTCORE_GIT_REPO`：仓库已 clone、技能已安装、GitHub MCP 工具可用 |
 | `git` | `git clone` 成功，`git push` 被拒绝 |
+| `java` | 新建一个 Java 8 的 Maven 项目（带 JUnit 测试），`mvn test` 通过 |
 
 测 Codex 时，把 `AGENTCORE_RUNTIME_ARN` 和 `AGENTCORE_CAPACITY_PROVIDER_ID` 换成部署输出 `CodexRuntimeArn` 和 `CodexCapacityProviderId`。`steer` 场景只适用于 Claude Code。
 

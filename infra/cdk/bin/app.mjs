@@ -21,6 +21,7 @@ new BotmuxAgentCoreStack(app, 'BotmuxAgentCore', {
     logRetentionDays: ctx('logRetentionDays'),
     hostEnabled: ctx('hostEnabled') !== false,
     codexEnabled: ctx('codexEnabled') !== false,
+    imageWithGradle: ctx('imageWithGradle') === true,
     claudeModelBackend: ctxObject('claudeModelBackend'),
     codexModelBackend: ctxObject('codexModelBackend'),
     codexModel: ctx('codexModel') ?? 'openai.gpt-6.1-sol',

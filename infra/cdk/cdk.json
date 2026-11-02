@@ -26,6 +26,7 @@
     "botmux:codexModel": "openai.gpt-6.1-sol",
     "botmux:codexModelRegion": "us-east-1",
     "botmux:claudeModelBackend": null,
-    "botmux:codexModelBackend": null
+    "botmux:codexModelBackend": null,
+    "botmux:imageWithGradle": false
   }
 }
