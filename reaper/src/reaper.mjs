@@ -42,7 +42,11 @@ export async function reap({ ledger, agentcore, ec2, config, now = Date.now(), l
       // session wins and keeps its volume.
       if (!(await ledger.claimForDeletion(record.runtimeSessionId, record.closedAt))) continue;
       try {
-        await agentcore.deleteSession({ capacityProviderId: record.capacityProviderId, runtimeSessionId: record.runtimeSessionId });
+        // microVM sessions have no capacity provider: their session storage
+        // expires on its own, so only the ledger changes.
+        if (record.capacityProviderId) {
+          await agentcore.deleteSession({ capacityProviderId: record.capacityProviderId, runtimeSessionId: record.runtimeSessionId });
+        }
       } catch (error) {
         if (error?.name !== 'ResourceNotFoundException') {
           summary.deleteFailed.push({ runtimeSessionId: record.runtimeSessionId, error: String(error?.message ?? error) });
@@ -61,13 +65,14 @@ export async function reap({ ledger, agentcore, ec2, config, now = Date.now(), l
     const record = known.get(id);
     return record && record.status !== 'deleted';
   };
-  for (const instance of await ec2.managedInstances(config.capacityProviderIds)) {
+  const cpIds = config.capacityProviderIds;
+  for (const instance of cpIds.length ? await ec2.managedInstances(cpIds) : []) {
     const id = tag(instance, SESSION_TAG);
     if (!id || !live(id)) {
       summary.orphanInstances.push({ instanceId: instance.InstanceId, state: instance.State?.Name, runtimeSessionId: id, capacityProviderId: tag(instance, CP_TAG) });
     }
   }
-  for (const volume of await ec2.managedVolumes(config.capacityProviderIds)) {
+  for (const volume of cpIds.length ? await ec2.managedVolumes(cpIds) : []) {
     const id = tag(volume, SESSION_TAG);
     if (!id || !live(id)) {
       summary.orphanVolumes.push({ volumeId: volume.VolumeId, sizeGiB: volume.Size, state: volume.State, runtimeSessionId: id, capacityProviderId: tag(volume, CP_TAG) });

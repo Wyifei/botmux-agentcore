@@ -109,13 +109,13 @@ class FakeAgentCore {
   }
 }
 
-function harness({ fake = new FakeAgentCore(), ledgerDir, attachmentsRoot = '/nonexistent' } = {}) {
+function harness({ fake = new FakeAgentCore(), ledgerDir, attachmentsRoot = '/nonexistent', config = CONFIG } = {}) {
   const events = [];
   const ledger = new Ledger(ledgerDir ?? mkdtempSync(join(tmpdir(), 'ledger-')));
   let durable;
   let clock = 0;
   const runner = new Runner({
-    client: fake, ledger, config: CONFIG, sleep: async () => {}, attachmentsRoot,
+    client: fake, ledger, config, sleep: async () => {}, attachmentsRoot,
     // Each reading is a second later, so screen redraws are never throttled.
     now: () => (clock += 1000),
     emit: event => {
@@ -294,6 +294,41 @@ test('resume onto an empty volume fails, deletes the stray session and marks the
   await second.cmd('resume', { sessionId: 'sess-1', cwd: '/tmp', state, resumeMode: 'rebuild' });
   assert.equal(second.events[0].code, 'workspace_lost');
   assert.deepEqual(fake.deleted, [rsid]);
+  assert.equal((await second.ledger.get(rsid)).status, 'deleted');
+});
+
+test('a microVM runtime (no capacity provider) starts, runs turns and resumes', async () => {
+  const config = { ...CONFIG, capacityProviderId: '' };
+  const fake = new FakeAgentCore();
+  const ledgerDir = mkdtempSync(join(tmpdir(), 'ledger-'));
+  const first = harness({ fake, ledgerDir, config });
+  await first.cmd('start', { sessionId: 'sess-1', cwd: '/tmp' });
+  const state = first.of('ready')[0].state;
+  assert.equal(state.providerState.capacityProviderId, '');
+  await first.cmd('turn', { turnId: 'turn-1', content: 'hi' });
+  await first.settle();
+  assert.equal(first.of('final').at(-1).content, 'done');
+
+  const second = harness({ fake, ledgerDir, config });
+  await second.cmd('resume', { sessionId: 'sess-1', cwd: '/tmp', state, resumeMode: 'rebuild' });
+  assert.equal(second.of('ready').length, 1);
+});
+
+test('a microVM workspace that is gone is stopped, not deleted (no capacity provider to delete from)', async () => {
+  const config = { ...CONFIG, capacityProviderId: '' };
+  const fake = new FakeAgentCore();
+  const ledgerDir = mkdtempSync(join(tmpdir(), 'ledger-'));
+  const first = harness({ fake, ledgerDir, config });
+  await first.cmd('start', { sessionId: 'sess-1', cwd: '/tmp' });
+  const state = first.of('ready')[0].state;
+  const rsid = state.providerState.runtimeSessionId;
+  fake.sessions.delete(rsid); // session storage expired, or reset by a runtime update
+
+  const second = harness({ fake, ledgerDir, config });
+  await second.cmd('resume', { sessionId: 'sess-1', cwd: '/tmp', state, resumeMode: 'rebuild' });
+  assert.equal(second.events[0].code, 'workspace_lost');
+  assert.deepEqual(fake.deleted, []);
+  assert.deepEqual(fake.stopped, [rsid]);
   assert.equal((await second.ledger.get(rsid)).status, 'deleted');
 });
 

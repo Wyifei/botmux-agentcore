@@ -14,7 +14,7 @@ setup() {
   printf 'TRANSFER_BUCKET=b\nAWS_REGION=ap-northeast-1\n' > "$T/opt/env"
   cat > "$T/stub/aws" <<'S'
 #!/bin/bash
-echo '[{"OutputKey":"RuntimeArn","OutputValue":"arn:runtime/x"},{"OutputKey":"CapacityProviderId","OutputValue":"cp-1"},{"OutputKey":"LedgerTable","OutputValue":"ledger-1"},{"OutputKey":"CodexRuntimeArn","OutputValue":"arn:runtime/codex"},{"OutputKey":"CodexCapacityProviderId","OutputValue":"cp-codex"}]'
+echo '[{"OutputKey":"RuntimeArn","OutputValue":"arn:runtime/x"},{"OutputKey":"CapacityProviderId","OutputValue":"cp-1"},{"OutputKey":"LedgerTable","OutputValue":"ledger-1"},{"OutputKey":"CodexRuntimeArn","OutputValue":"arn:runtime/codex"},{"OutputKey":"CodexCapacityProviderId","OutputValue":"cp-codex"},{"OutputKey":"MicrovmRuntimeArn","OutputValue":"arn:runtime/mvm"}]'
 S
   printf '#!/bin/bash\necho "$@" >> "%s/botmux.log"\n[ "$1" = status ] && echo "botmux-0  1  online"\nexit 0\n' "$T" > "$T/stub/botmux"
   printf '#!/bin/bash\necho ec2-user\n' > "$T/stub/id"
@@ -74,5 +74,16 @@ before=$(cat "$HOME/.botmux/bots.json")
 if bash "$HERE/configure-bot.sh" --no-restart > "$T/out" 2>&1; then fail "ran without --agent"; fi
 grep -q -- '--agent is required' "$T/out" || fail "no hint that --agent is required"
 [ "$before" = "$(cat "$HOME/.botmux/bots.json")" ] || fail "bots.json changed without --agent"
+
+# 7. --compute microvm: the microVM runtime, no capacity provider (a stale one is removed)
+echo '[{"larkAppId":"cli_m","cliId":"remote-runner","env":{"AGENTCORE_CAPACITY_PROVIDER_ID":"cp-1"}}]' > "$HOME/.botmux/bots.json"
+bash "$HERE/configure-bot.sh" --agent claude --compute microvm --no-restart > /dev/null
+jq -e '.[0].displayName == "Claude Code (AgentCore microVM)" and .[0].env.AGENTCORE_RUNTIME_ARN == "arn:runtime/mvm"
+  and (.[0].env | has("AGENTCORE_CAPACITY_PROVIDER_ID") | not)' \
+  "$HOME/.botmux/bots.json" >/dev/null || fail "microvm bot not configured"
+# …and fails clearly when that runtime is not deployed
+if bash "$HERE/configure-bot.sh" --agent codex --compute microvm --no-restart > "$T/out" 2>&1; then fail "codex microvm accepted without its runtime"; fi
+grep -q 'CodexMicrovmRuntimeArn' "$T/out" || fail "no hint about the missing microVM runtime"
+if bash "$HERE/configure-bot.sh" --agent claude --compute gpu --no-restart > /dev/null 2>&1; then fail "unknown compute accepted"; fi
 
 echo "configure-bot.sh: all tests passed"

@@ -39,6 +39,8 @@ const REPO_ROOT = fileURLToPath(new URL('../../../', import.meta.url));
 
 // Sessions are capped at 14 days, the AgentCore maximum.
 const MAX_LIFETIME_SECONDS = 14 * 24 * 3600;
+// microVM runtimes cap idle timeout and lifetime at 8 hours.
+const MICROVM_MAX_SECONDS = 8 * 3600;
 // Each session's EBS volume, mounted where the containers keep their state.
 const WORKSPACE_VOLUME = 'workspace';
 const WORKSPACE_MOUNT = '/mnt/workspace';
@@ -103,6 +105,27 @@ export function validateModelBackend(agent, backend) {
   }
 }
 
+/**
+ * botmux:microvmAgents lists the agents that also get a microVM runtime next
+ * to their EC2 (instances) one, from the same image. A bot picks one of the
+ * two by its runtime ARN, so one CLI can serve an EC2 bot and a microVM bot.
+ * microVM: serverless, faster starts, billed by use, managed session storage
+ * (1 GB per session, preview) - for short tasks on small repositories.
+ */
+export const MICROVM_AGENTS = ['claude', 'codex'];
+export function validateMicrovmAgents(agents, { codexEnabled, sessionIdleSeconds }) {
+  if (!Array.isArray(agents)) throw new Error('botmux:microvmAgents must be a list, e.g. ["claude"]');
+  for (const agent of agents) {
+    if (!MICROVM_AGENTS.includes(agent)) {
+      throw new Error(`botmux:microvmAgents entries must be ${MICROVM_AGENTS.join(' or ')} (got ${agent})`);
+    }
+    if (agent === 'codex' && !codexEnabled) throw new Error('botmux:microvmAgents lists codex but botmux:codexEnabled is false');
+  }
+  if (agents.length && sessionIdleSeconds > MICROVM_MAX_SECONDS) {
+    throw new Error(`botmux:sessionIdleSeconds must be at most ${MICROVM_MAX_SECONDS} with microVM runtimes`);
+  }
+}
+
 export class BotmuxAgentCoreStack extends Stack {
   constructor(scope, id, props) {
     super(scope, id, props);
@@ -110,6 +133,7 @@ export class BotmuxAgentCoreStack extends Stack {
     const names = resourceNames(config.namePrefix);
     validateModelBackend('claude', config.claudeModelBackend);
     validateModelBackend('codex', config.codexModelBackend);
+    validateMicrovmAgents(config.microvmAgents, config);
     Tags.of(this).add('project', names.tag);
 
     // ── network ──────────────────────────────────────────────────────────
@@ -149,6 +173,8 @@ export class BotmuxAgentCoreStack extends Stack {
             `arn:aws:logs:${this.region}:${this.account}:log-group:${names.logRoot}/*`,
             `arn:aws:logs:${this.region}:${this.account}:log-group:/aws/bedrock-agentcore/runtimes/${names.runtime.claude}-*`,
             `arn:aws:logs:${this.region}:${this.account}:log-group:/aws/bedrock-agentcore/runtimes/${names.runtime.codex}-*`,
+            ...config.microvmAgents.map(agent =>
+              `arn:aws:logs:${this.region}:${this.account}:log-group:/aws/bedrock-agentcore/runtimes/${names.runtime[agent]}_mvm-*`),
           ],
         },
       },
@@ -364,11 +390,12 @@ export class BotmuxAgentCoreStack extends Stack {
     };
     // The construct ids are those of the first deployments: they are the
     // CloudFormation logical ids, and changing them would replace resources.
-    const { capacityProvider, runtime } = this.agentRuntime(shared, {
+    const { capacityProvider, runtime, microvmRuntime } = this.agentRuntime(shared, {
       ids: { source: 'ClaudeCodeImageSource', repo: 'ClaudeCodeImageRepo', image: 'ClaudeCodeImage',
         metrics: 'CliMetricsLogs', capacityProvider: 'CapacityProvider', runtime: 'Runtime', logGroup: '' },
       runtimeName: names.runtime.claude,
       containerDir: 'claude-code', otherAgentDirs: ['codex'],
+      microvm: config.microvmAgents.includes('claude') ? { runtimeId: 'MicrovmRuntime', logGroup: 'Microvm' } : null,
       cpDescription: 'botmux Claude Code sessions (one EC2 instance per Lark topic)',
       runtimeDescription: 'botmux remote runner: Claude Code via the Claude Agent SDK',
       compute: { instanceTypes: config.instanceTypes, workspaceGiB: config.workspaceGiB,
@@ -393,6 +420,7 @@ export class BotmuxAgentCoreStack extends Stack {
           metrics: 'CodexMetricsLogs', capacityProvider: 'CodexCapacityProvider', runtime: 'CodexRuntime', logGroup: 'Codex' },
         runtimeName: names.runtime.codex,
         containerDir: 'codex', otherAgentDirs: ['claude-code'],
+        microvm: config.microvmAgents.includes('codex') ? { runtimeId: 'CodexMicrovmRuntime', logGroup: 'CodexMicrovm' } : null,
         cpDescription: 'botmux Codex sessions (one EC2 instance per Lark topic)',
         runtimeDescription: 'botmux remote runner: Codex CLI (codex exec --json)',
         compute: { instanceTypes: config.codexInstanceTypes, workspaceGiB: config.codexWorkspaceGiB,
@@ -405,7 +433,7 @@ export class BotmuxAgentCoreStack extends Stack {
       });
     }
     const capacityProviders = [capacityProvider, ...(codex ? [codex.capacityProvider] : [])];
-    const runtimes = [runtime, ...(codex ? [codex.runtime] : [])];
+    const runtimes = [runtime, microvmRuntime, codex?.runtime, codex?.microvmRuntime].filter(Boolean);
 
     // ── lifecycle: ledger + reaper ───────────────────────────────────────
     const ledger = new dynamodb.Table(this, 'Ledger', {
@@ -484,6 +512,9 @@ export class BotmuxAgentCoreStack extends Stack {
 
     new CfnOutput(this, 'RuntimeArn', { value: runtimeArn });
     new CfnOutput(this, 'CapacityProviderId', { value: capacityProvider.attrCapacityProviderId });
+    // microVM runtimes have no capacity provider: their bots leave
+    // AGENTCORE_CAPACITY_PROVIDER_ID unset (configure-bot.sh --compute microvm).
+    if (microvmRuntime) new CfnOutput(this, 'MicrovmRuntimeArn', { value: microvmRuntime.attrAgentRuntimeArn });
     new CfnOutput(this, 'LedgerTable', { value: ledger.tableName });
     new CfnOutput(this, 'ProviderRoleArn', { value: providerRole.roleArn });
     new CfnOutput(this, 'GatewayUrl', { value: gateway.attrGatewayUrl });
@@ -491,6 +522,7 @@ export class BotmuxAgentCoreStack extends Stack {
     if (codex) {
       new CfnOutput(this, 'CodexRuntimeArn', { value: codex.runtime.attrAgentRuntimeArn });
       new CfnOutput(this, 'CodexCapacityProviderId', { value: codex.capacityProvider.attrCapacityProviderId });
+      if (codex.microvmRuntime) new CfnOutput(this, 'CodexMicrovmRuntimeArn', { value: codex.microvmRuntime.attrAgentRuntimeArn });
     }
 
     if (config.hostEnabled) this.botmuxHost({ vpc, config, names, providerPolicy });
@@ -498,7 +530,8 @@ export class BotmuxAgentCoreStack extends Stack {
 
   /**
    * One agent: its image (built by CodeBuild), metrics log group, capacity
-   * provider and runtime, plus the runtime log group's retention and key.
+   * provider and runtime, plus the runtime log group's retention and key;
+   * with `agent.microvm`, also a microVM runtime from the same image.
    * `shared` holds what every agent uses; `agent` the per-agent differences,
    * including the construct ids that keep existing logical ids stable.
    */
@@ -576,7 +609,34 @@ export class BotmuxAgentCoreStack extends Stack {
     });
     for (const dependency of shared.dependsOn) runtime.node.addDependency(dependency);
     this.pinRuntimeLogGroup(ids.logGroup, runtime, logKey, retention);
-    return { runtime, capacityProvider };
+
+    let microvmRuntime = null;
+    if (agent.microvm) {
+      microvmRuntime = new agentcore.CfnRuntime(this, agent.microvm.runtimeId, {
+        agentRuntimeName: `${agent.runtimeName}_mvm`,
+        description: `${agent.runtimeDescription} (microVM)`,
+        roleArn: executionRole.roleArn,
+        agentRuntimeArtifact: { containerConfiguration: { containerUri: image.containerUri } },
+        // The new microVM platform: snapshot-based cold starts, memory billed by use.
+        platformVersion: 'V2',
+        networkConfiguration: {
+          networkMode: 'VPC',
+          networkModeConfig: { subnets: privateSubnets, securityGroups: [securityGroup.securityGroupId] },
+        },
+        lifecycleConfiguration: { idleRuntimeSessionTimeout: config.sessionIdleSeconds, maxLifetime: MICROVM_MAX_SECONDS },
+        // Managed session storage survives stop/resume: 1 GB per session,
+        // cleared after 14 idle days, and reset when the runtime version changes.
+        filesystemConfigurations: [{ sessionStorage: { mountPath: WORKSPACE_MOUNT } }],
+        environmentVariables: {
+          ...shared.env,
+          BOTMUX_METRICS_LOG_GROUP: metrics.logGroupName,
+          ...agent.env,
+        },
+      });
+      for (const dependency of shared.dependsOn) microvmRuntime.node.addDependency(dependency);
+      this.pinRuntimeLogGroup(agent.microvm.logGroup, microvmRuntime, logKey, retention);
+    }
+    return { runtime, capacityProvider, microvmRuntime };
   }
 
   /**

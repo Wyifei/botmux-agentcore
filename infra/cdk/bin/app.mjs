@@ -4,7 +4,7 @@ import { BotmuxAgentCoreStack } from '../lib/stack.mjs';
 
 const app = new App();
 const ctx = key => app.node.tryGetContext(`botmux:${key}`);
-// Objects in cdk.json; JSON strings when given with `cdk deploy -c botmux:x='{...}'`.
+// Objects and lists in cdk.json; JSON strings when given with `cdk deploy -c botmux:x='{...}'`.
 const ctxObject = key => { const v = ctx(key); return typeof v === 'string' ? JSON.parse(v) : (v ?? null); };
 
 // A second deployment in the same account and region needs its own stack
@@ -13,6 +13,7 @@ new BotmuxAgentCoreStack(app, ctx('stackName') ?? 'BotmuxAgentCore', {
   env: { account: ctx('account'), region: ctx('region') },
   description: 'botmux remote runner on Amazon Bedrock AgentCore (Claude Code)',
   config: {
+    microvmAgents: ctxObject('microvmAgents') ?? [],
     instanceTypes: ctx('instanceTypes'),
     workspaceGiB: ctx('workspaceGiB'),
     instanceIdleSeconds: ctx('instanceIdleSeconds'),

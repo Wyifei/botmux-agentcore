@@ -194,6 +194,7 @@ read -s GH_PAT && aws bedrock-agentcore-control create-api-key-credential-provid
 | `botmux:codexEnabled` | 是否部署 Codex 的 runtime | `true` |
 | `botmux:codexModel` / `botmux:codexModelRegion` | Codex 的默认模型和调用区域 | `openai.gpt-6.1-sol` / `us-east-1` |
 | `botmux:imageWithGradle` | 镜像里是否预装 Gradle 8（约 130 MB） | `false` |
+| `botmux:microvmAgents` | 哪些 CLI 再加一个 microVM runtime，例如 `["claude"]`。见[用 microVM 跑短任务](#用-microvm-跑短任务可选) | `[]` |
 | `botmux:claudeModelBackend` / `botmux:codexModelBackend` | 客户自己的模型后端，`null` 表示用 Bedrock。见[使用自己的模型后端](#使用自己的模型后端可选) | `null` |
 | `botmux:hostEnabled` | 是否创建 botmux 主机 | `true` |
 | `botmux:hostInstanceType` / `botmux:hostVolumeGiB` | botmux 主机的规格和根卷大小 | `t4g.large` / `30` |
@@ -263,13 +264,14 @@ configure-bot.sh --agent claude --git-repo owner/repo   # 同时设置新话题�
 
 `botmux setup` 只生成飞书应用的基本配置，它不知道 provider 在哪，也不知道要连哪个 AgentCore runtime。这一步由脚本 `configure-bot.sh` 完成：
 - **选 bot**：自动选中 `cliId` 为 `remote-runner` 的 bot，或者 `bots.json` 里唯一的 bot。有多个候选时，脚本会列出来，请用 `--app-id cli_xxx` 指定。
-- **读部署信息**：从这次部署的 CloudFormation 栈读出 runtime ARN、capacity provider ID 和回收记录表，不需要手工填写。
+- **读部署信息**：从这次部署的 CloudFormation 栈读出 runtime ARN、capacity provider ID（microVM 没有）和回收记录表，不需要手工填写。
 - **选 CLI**（必填，没有默认值）：`--agent claude` 或 `--agent codex`，决定连哪个 runtime。`bots.json` 和 botmux 日志里显示的启动命令分别是 `claude-remote` 和 `codex-remote`。
 - **改配置**：先备份 `bots.json`，再写入 `backendType`、`cliPathOverride`、`remoteRunner`、`env`。飞书凭证、`allowedUsers`、你自己加的 env 变量都会保留。
 - **重启**：最后启动或重启 botmux。
 
 脚本可以重复运行，比如以后某次部署替换了 runtime，再运行一次就会更新成新的值。
 - `--app-id cli_xxx`：指定要配置的 bot；
+- `--compute microvm`：接这个 CLI 的 microVM runtime，默认 `ec2`（见[用 microVM 跑短任务](#用-microvm-跑短任务可选)）；
 - `--git-repo owner/repo` / `--git-branch`：新话题自动 clone 的仓库和分支；
 - `--no-restart`：只改配置，不重启 botmux。
 
@@ -401,6 +403,28 @@ Registry ID 默认从 `infra/cdk/outputs.json` 读取。同名技能已经存在
 两种情况下 agent 看到的都只是占位 key `botmux-model-proxy`，真实 key 只在容器服务进程的内存里。
 
 **已验证**：2026-11-02 用一个同时提供 Anthropic Messages 和 OpenAI Responses 接口的外部网关实测过，Claude Code 和 Codex 都能正常对话、执行命令、上报用量。真实 key 没有出现在 runtime 环境变量、CloudFormation 模板和 `cdk.out` 中，agent 运行的命令也只能看到占位 key（端到端测试的 `keycheck` 场景）。
+
+### 用 microVM 跑短任务（可选）
+
+默认每个话题一台 EC2 加一块 EBS 卷。AgentCore Runtime 也可以用 serverless 的 microVM 运行同一个镜像：启动快，按实际用量计费，短任务更便宜。两种可以同时用：同一种 CLI 配两个 bot，一个走 EC2，一个走 microVM。
+
+1. 在 `cdk.json` 里设置 `"botmux:microvmAgents": ["claude"]`（Codex 也要的话写 `["claude", "codex"]`），然后 `cdk deploy`。这只会**新增** runtime `botmux_claude_code_mvm`（和 `botmux_codex_mvm`），现有的 EC2 runtime、会话和卷都不受影响。
+2. 新建一个飞书 bot，接到 microVM runtime：
+
+   ```bash
+   botmux setup add --create-app --allowed-users <owner> --app-name botmux-claude-mvm
+   configure-bot.sh --agent claude --compute microvm --app-id <新 bot 的 larkAppId>
+   ```
+
+| | EC2（默认） | microVM |
+|---|---|---|
+| 工作区 | EBS 卷，`botmux:workspaceGiB`（默认 30 GiB） | 托管的会话存储，**每个会话最多 1 GB**（预览功能） |
+| 会话的最长时间 | 14 天 | 8 小时；`sessionIdleSeconds` 也不能超过 8 小时 |
+| 冷启动 | 约 55–100 秒 | 快得多，需要实测 |
+| 闲置的工作区 | `/close` 满 7 天后由回收 Lambda 删除 | 闲置 14 天后自动清除；回收 Lambda 只更新回收记录 |
+| 部署新版本 | 卷不受影响 | **runtime 每次更新版本（比如镜像重建），所有会话的工作区都会被重置**，旧话题只能开新会话 |
+
+适合仓库小、任务短、对等待时间敏感的场景。大仓库、Java 项目（Maven 本地仓库很容易超过 1 GB）和需要长期保留工作区的话题，继续用 EC2。
 
 ### 在本机运行 botmux（不用 botmux 主机）
 

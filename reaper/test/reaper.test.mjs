@@ -98,3 +98,11 @@ test('reports stale active sessions and orphaned managed resources, and emits EM
   assert.equal(emf.OrphanVolumes, 1);
   assert.equal(emf.StaleActiveSessions, 1);
 });
+
+test('a closed microVM session past retention is only marked deleted (no capacity provider to delete from)', async () => {
+  const h = harness([{ runtimeSessionId: 'mvm', status: 'closed', closedAt: days(8), capacityProviderId: '' }]);
+  const summary = await h.run();
+  assert.deepEqual(summary.deleted, ['mvm']);
+  assert.deepEqual(h.deleted, []);
+  assert.equal(h.rows.get('mvm').status, 'deleted');
+});

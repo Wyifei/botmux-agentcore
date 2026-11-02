@@ -175,6 +175,11 @@ export class Runner {
     };
   }
 
+  /** Free the session's compute and storage: delete it (instances) or stop it (microVM, storage expires on its own). */
+  releaseRemote() {
+    return this.target.capacityProviderId ? this.client.deleteSession(this.target) : this.client.stopSession(this.target);
+  }
+
   get repository() {
     if (!this.config.gitRepo) return undefined;
     return { url: this.config.gitRepo, ...(this.config.gitBranch ? { branch: this.config.gitBranch } : {}) };
@@ -244,9 +249,10 @@ export class Runner {
   }
 
   async start(command) {
+    // capacityProviderId is empty for a microVM runtime (no capacity provider).
     const { runtimeArn, qualifier, capacityProviderId } = this.config;
-    if (!runtimeArn || !capacityProviderId) {
-      this.fail(command, 'config_missing', 'AGENTCORE_RUNTIME_ARN and AGENTCORE_CAPACITY_PROVIDER_ID must be set');
+    if (!runtimeArn) {
+      this.fail(command, 'config_missing', 'AGENTCORE_RUNTIME_ARN must be set');
       return;
     }
     this.takeLaunchOptions(command);
@@ -285,7 +291,7 @@ export class Runner {
   async resume(command) {
     const state = command.state;
     const ps = state?.providerState;
-    if (state?.provider !== PROVIDER || !ps?.runtimeSessionId || !ps.runtimeArn || !ps.capacityProviderId) {
+    if (state?.provider !== PROVIDER || !ps?.runtimeSessionId || !ps.runtimeArn) {
       this.fail(command, 'state_invalid', 'resume state was not produced by the agentcore provider');
       return;
     }
@@ -320,7 +326,7 @@ export class Runner {
     if (hello.workspace !== 'matched') {
       // A fresh empty volume was provisioned for a session we believed alive:
       // never adopt it as the old conversation, and release it right away.
-      await this.client.deleteSession(this.target).catch(error => this.log(`delete after lost workspace failed: ${error}`));
+      await this.releaseRemote().catch(error => this.log(`release after lost workspace failed: ${error}`));
       await this.ledger.update(ps.runtimeSessionId, { status: 'deleted', deletedAt: new Date().toISOString(), deletedReason: 'workspace_lost' });
       return this.remoteGone(command, state, 'workspace_lost', rebuild, '远端工作区已丢失，无法恢复原会话。');
     }

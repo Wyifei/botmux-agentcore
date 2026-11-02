@@ -4,8 +4,9 @@ import { reap } from './src/reaper.mjs';
 
 function config(env = process.env) {
   const capacityProviderIds = (env.CAPACITY_PROVIDER_IDS ?? '').split(',').map(s => s.trim()).filter(Boolean);
-  if (!env.LEDGER_TABLE || capacityProviderIds.length === 0) {
-    throw new Error('LEDGER_TABLE and CAPACITY_PROVIDER_IDS must be set');
+  // CAPACITY_PROVIDER_IDS is empty when every agent runs on microVMs.
+  if (!env.LEDGER_TABLE) {
+    throw new Error('LEDGER_TABLE must be set');
   }
   return {
     table: env.LEDGER_TABLE,

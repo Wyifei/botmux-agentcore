@@ -391,6 +391,7 @@ CLI ──(占位 key)──▶ 127.0.0.1:8765 代理 ──(真实 key)──�
 | Codex（可选，`botmux:codexEnabled`） | 自己的镜像（ECR `botmux/codex`）、capacity provider（`botmux_codex_cp`）和 runtime（`botmux_codex`）；共用 VPC、执行角色、Gateway、Registry、Identity、回收记录表和回收 Lambda。镜像源码各自排除另一个 CLI 的目录，所以改一个不会让另一个重建。执行角色多了 `bedrock-mantle:*Inference` 等权限 |
 | 客户模型后端（可选） | 执行角色只能对配置的凭证执行 `GetResourceApiKey`，只能读对应的 secret |
 | provider 权限 | 托管策略和可 assume 的角色：调用所有 runtime、`StopRuntimeSession`、删除所有 capacity provider 下的会话、读写回收记录表 |
+| microVM runtime（可选，`botmux:microvmAgents`） | 每个列出的 CLI 再加一个 runtime `<名字>_mvm`：同一个镜像和环境变量，`platformVersion: V2`，VPC 模式（同一组私有子网和安全组），会话存储挂到 `/mnt/workspace`，空闲超时和最长寿命不超过 8 小时。没有 capacity provider，所以 bot 不设 `AGENTCORE_CAPACITY_PROVIDER_ID`：provider 关闭丢失的工作区时用 `StopRuntimeSession` 代替 `DeleteCapacityProviderSession`，回收 Lambda 对这些记录只改回收记录表。只新增资源，不改现有的 EC2 runtime |
 | botmux 主机（可选，`botmux:hostEnabled`） | 见下文 |
 
 **botmux 主机**（`BotmuxAgentCoreStack.botmuxHost`）：在 AWS 上跑 botmux 和 provider，调用链变成"飞书 ⇄ botmux（EC2）⇄ provider ⇄ AgentCore"。
