@@ -3,6 +3,7 @@
   "context": {
     "botmux:account": "870414140965",
     "botmux:region": "ap-northeast-1",
+    "botmux:namePrefix": "botmux",
     "botmux:instanceTypes": [
       "m7g.large"
     ],

@@ -19,7 +19,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import os
+import re
 import signal
 import sys
 from pathlib import Path
@@ -35,6 +37,8 @@ try:
 except ImportError:  # running without OpenTelemetry (local unit tests)
     trace = None
 
+log = logging.getLogger("botmux_container.codex")
+
 MAX_TOOL_TEXT = 4000
 # Codex gives MCP servers only a small fixed environment plus what the config
 # lists. The Gateway proxy signs with the runtime's AWS credentials, so these
@@ -48,6 +52,11 @@ MCP_FORWARD_ENV = [
 ]
 MAX_LINE_BYTES = 16 * 1024 * 1024
 STDERR_TAIL_LINES = 20
+# The model can come from the user (botmux /model) and the thread id from
+# stored state; both reach the Codex command line as argv elements (no shell)
+# and must look like plain identifiers, never like options.
+MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,199}$")
+THREAD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,127}$")
 # Codex accepts these model_reasoning_effort values; botmux's "max" maps to the top one.
 EFFORTS = {"low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "xhigh"}
 
@@ -158,25 +167,45 @@ class UsageStore:
     def __init__(self, path: Path):
         self.path = path
 
-    def _load(self) -> dict[str, Any]:
+    def _load(self) -> Optional[dict[str, Any]]:
+        """Stored totals: {} when there are none yet, None when the file exists
+        but cannot be read or parsed (the previous totals are then unknown)."""
         try:
-            return json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
             return {}
+        except (OSError, ValueError) as e:
+            log.warning("codex usage totals %s unreadable (%s)", self.path, type(e).__name__)
+            return None
+        if not isinstance(data, dict):
+            log.warning("codex usage totals %s malformed (not an object)", self.path)
+            return None
+        return data
 
-    def turn_usage(self, thread_id: Optional[str], totals: dict[str, Any]) -> dict[str, int]:
+    def _save(self, data: dict[str, Any]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data), encoding="utf-8")
+        tmp.replace(self.path)
+
+    def turn_usage(self, thread_id: Optional[str], totals: dict[str, Any]) -> Optional[dict[str, int]]:
+        """This turn's usage, or None when it cannot be known."""
         current = {k: int(totals.get(k) or 0) for k in self.FIELDS}
-        previous = self._load().get(thread_id or "", {}) if thread_id else {}
+        data = self._load()
+        if thread_id and data is None:
+            # Without the previous total, reporting `current` would pass the
+            # conversation's total off as this turn's. Report nothing instead,
+            # and start over so the next turn is right again.
+            self._save({thread_id: current})
+            return None
+        data = data or {}
+        previous = data.get(thread_id, {}) if thread_id else {}
         delta = {k: current[k] - int(previous.get(k, 0)) for k in self.FIELDS}
         if any(v < 0 for v in delta.values()):
             delta = current  # totals were reset (new thread under the same id): take them as-is
         if thread_id:
-            data = self._load()
             data[thread_id] = current
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(data), encoding="utf-8")
-            tmp.replace(self.path)
+            self._save(data)
         return delta
 
 
@@ -345,6 +374,10 @@ class CodexDriver:
         ), encoding="utf-8")
 
     def command(self, req: TurnRequest, project: Path, model: str) -> list[str]:
+        if not MODEL_RE.match(model):
+            raise ValueError("model name is not a plain identifier")
+        if req.resume_thread_id is not None and not THREAD_ID_RE.match(req.resume_thread_id):
+            raise ValueError("thread id is not a plain identifier")
         cmd = [self.codex_bin, "exec", "--json", "--skip-git-repo-check",
                # Unattended: no approval prompts; the AgentCore instance is the sandbox.
                "--dangerously-bypass-approvals-and-sandbox", "-C", str(project), "-m", model]
@@ -384,6 +417,8 @@ class CodexDriver:
         spans = _Spans(req.prompt, model) if trace else None
         mapper = EventMapper(emit, spans)
         mapper.thread_id = req.resume_thread_id
+        # argv list, no shell: the executable is fixed by the image and every
+        # variable element is validated in command().
         proc = await asyncio.create_subprocess_exec(
             *self.command(req, project, model), cwd=str(project), env=self._env(req),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
@@ -397,13 +432,21 @@ class CodexDriver:
             await proc.stdin.drain()
             proc.stdin.close()
             stderr_task = asyncio.create_task(_tail(proc.stderr, stderr_tail))
+            skipped = 0
             async for raw in proc.stdout:
                 try:
                     event = json.loads(raw)
                 except ValueError:
+                    # `codex exec --json` prints one event per line; anything
+                    # else is not part of the protocol. Counted and sampled.
+                    if skipped == 0:
+                        log.warning("codex printed a non-JSON line: %s", raw[:200].decode(errors="replace").rstrip())
+                    skipped += 1
                     continue
                 if isinstance(event, dict):
                     mapper.feed(event)
+            if skipped:
+                log.warning("codex printed %d non-JSON line(s) in turn %s", skipped, req.turn_id)
             returncode = await proc.wait()
             await stderr_task
         except asyncio.CancelledError:
@@ -432,8 +475,12 @@ class CodexDriver:
         elif mapper.failed:
             code, status, message = "codex_turn_failed", "failed", mapper.failed
         else:
-            detail = mapper.last_error or " | ".join(stderr_tail[-3:]) or "no output"
-            code, status, message = "codex_exited", "failed", f"codex exited with code {returncode}: {detail}"
+            # Codex's stderr is already in the runtime log ([codex] lines); it
+            # can hold paths and command lines, so it is not shown in chat.
+            log.warning("codex exited with code %s without finishing the turn; last stderr: %s",
+                        returncode, " | ".join(stderr_tail[-3:]) or "-")
+            code, status, message = "codex_exited", "failed", \
+                f"codex exited with code {returncode} before finishing the turn; see the runtime log"
         if spans:
             spans.end(mapper.last_message, usage, message)
         failure = {"type": "failure", "code": code, "message": _clip(message), "status": status, "retryable": False}

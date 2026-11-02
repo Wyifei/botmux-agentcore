@@ -1,6 +1,5 @@
 import asyncio
 import json
-import os
 import sys
 import textwrap
 import tomllib
@@ -11,7 +10,6 @@ FIXTURES = Path(__file__).parent / "fixtures" / "codex"
 sys.path.insert(0, str(ROOT / "common"))
 sys.path.insert(0, str(ROOT / "codex"))
 
-import codex_driver  # noqa: E402
 from botmux_container import TurnRequest  # noqa: E402
 from codex_driver import CodexDriver, EventMapper, UsageStore, render_config  # noqa: E402
 
@@ -179,3 +177,33 @@ def test_customer_backend_goes_through_the_local_proxy_with_a_placeholder_key(tm
     monkeypatch.setenv("BOTMUX_MODEL_BACKEND_KIND", "anthropic")
     with pytest.raises(ValueError):
         CodexDriver(tmp_path)
+
+
+def test_unreadable_usage_totals_make_the_turn_usage_unknown(tmp_path, caplog):
+    store = UsageStore(tmp_path / "usage.json")
+    (tmp_path / "usage.json").write_text("{not json")
+    totals = replay("turn2_resumed.jsonl")[0].totals
+    assert store.turn_usage("thread-1", totals) is None, "a running total must not pass for one turn's usage"
+    assert "unreadable" in caplog.text
+    # The file is rewritten, so the next turn is measured again.
+    assert store.turn_usage("thread-1", {**totals, "input_tokens": totals["input_tokens"] + 5})["input_tokens"] == 5
+
+
+def test_codex_exit_message_keeps_stderr_out_of_chat(tmp_path, monkeypatch):
+    script = tmp_path / "empty.jsonl"
+    script.write_text("not json at all\n")
+    _, events, _ = run_fake(tmp_path, monkeypatch, script)
+    assert events[-1]["code"] == "codex_exited" and "runtime log" in events[-1]["message"]
+
+
+def test_model_and_thread_id_must_be_plain_identifiers(tmp_path):
+    import pytest
+    d = CodexDriver(tmp_path, codex_bin="codex")
+    project = tmp_path / "project"
+    for ok in ["openai.gpt-6.1-sol", "gpt-6.1-terra", "global.anthropic.claude-sonnet-5-5[1m]"]:
+        assert ok in d.command(TurnRequest(turn_id="t", prompt="p"), project, ok)
+    for bad in ["--config=x", "-c", "m; rm -rf /", ""]:
+        with pytest.raises(ValueError):
+            d.command(TurnRequest(turn_id="t", prompt="p"), project, bad)
+    with pytest.raises(ValueError):
+        d.command(TurnRequest(turn_id="t", prompt="p", resume_thread_id="--last"), project, "m")

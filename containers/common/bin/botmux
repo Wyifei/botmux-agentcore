@@ -75,21 +75,21 @@ def image_payload(paths):
     return images
 
 
-def cmd_send(a):
-    text = a.text if a.text is not None else sys.stdin.read()
-    if not text.strip() and not a.images:
+def cmd_send(args):
+    text = args.text if args.text is not None else sys.stdin.read()
+    if not text.strip() and not args.images:
         die("nothing to send")
     if len(text.encode()) > MAX_CONTENT_BYTES:
         die("message exceeds 32 KiB")
-    kind = "final" if a.final else a.response_kind
+    kind = "final" if args.final else args.response_kind
     body = {"content": text, "responseKind": kind, "mention": "none"}
-    if a.mention:
-        if a.mention == ["requester"]:
+    if args.mention:
+        if args.mention == ["requester"]:
             body["mention"] = "requester"
         else:
-            body["mention"], body["mentions"] = "explicit", a.mention
-    if a.images:
-        body["images"] = image_payload([p for group in a.images for p in group.split(",") if p])
+            body["mention"], body["mentions"] = "explicit", args.mention
+    if args.images:
+        body["images"] = image_payload([p for group in args.images for p in group.split(",") if p])
     result = call("outbound", {"message": body})
     if result.get("outcome") == "delivered":
         print(f"sent ({result.get('messageId', '')})")
@@ -122,8 +122,8 @@ def run_tool(request):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="botmux", description=__doc__.splitlines()[1])
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    parser = argparse.ArgumentParser(prog="botmux", description=__doc__.splitlines()[1])
+    sub = parser.add_subparsers(dest="cmd", required=True)
 
     send = sub.add_parser("send", help="send a message to the current topic")
     send.add_argument("text", nargs="?")
@@ -133,10 +133,10 @@ def main(argv=None):
     send.add_argument("--final", action="store_true",
                       help="this message IS the turn's final answer (once per turn; use when it needs images)")
 
-    hist = sub.add_parser("history", help="read recent messages")
-    hist.add_argument("--limit", type=int)
-    hist.add_argument("--scope", choices=["session", "thread", "chat", "ambient"])
-    hist.add_argument("--with-card-json", action="store_true")
+    history_cmd = sub.add_parser("history", help="read recent messages")
+    history_cmd.add_argument("--limit", type=int)
+    history_cmd.add_argument("--scope", choices=["session", "thread", "chat", "ambient"])
+    history_cmd.add_argument("--with-card-json", action="store_true")
 
     quoted = sub.add_parser("quoted", help="read a quoted message and its attachments")
     quoted.add_argument("message_id")
@@ -150,76 +150,76 @@ def main(argv=None):
     skill.add_argument("name", nargs="?")
     skill.add_argument("path", nargs="?")
 
-    sch = sub.add_parser("schedule", help="scheduled tasks in this chat")
-    sch.add_argument("action", choices=["list", "add", "update", "remove", "pause", "resume", "run"])
-    sch.add_argument("task_id", nargs="?")
-    sch.add_argument("--schedule")
-    sch.add_argument("--prompt")
-    sch.add_argument("--name")
-    sch.add_argument("--position", choices=["top-level", "topic", "new-topic"])
-    sch.add_argument("--follow-active", action="store_true")
-    sch.add_argument("--topic-title")
-    sch.add_argument("--silent", action="store_true")
-    sch.add_argument("--model")
-    sch.add_argument("--reasoning-effort", choices=["low", "medium", "high", "xhigh", "max", "ultra"])
-    sch.add_argument("--calendar")
-    sch.add_argument("--clear-calendar", action="store_true")
-    sch.add_argument("--calendar-day-type", choices=["workday", "restday"])
+    schedule_cmd = sub.add_parser("schedule", help="scheduled tasks in this chat")
+    schedule_cmd.add_argument("action", choices=["list", "add", "update", "remove", "pause", "resume", "run"])
+    schedule_cmd.add_argument("task_id", nargs="?")
+    schedule_cmd.add_argument("--schedule")
+    schedule_cmd.add_argument("--prompt")
+    schedule_cmd.add_argument("--name")
+    schedule_cmd.add_argument("--position", choices=["top-level", "topic", "new-topic"])
+    schedule_cmd.add_argument("--follow-active", action="store_true")
+    schedule_cmd.add_argument("--topic-title")
+    schedule_cmd.add_argument("--silent", action="store_true")
+    schedule_cmd.add_argument("--model")
+    schedule_cmd.add_argument("--reasoning-effort", choices=["low", "medium", "high", "xhigh", "max", "ultra"])
+    schedule_cmd.add_argument("--calendar")
+    schedule_cmd.add_argument("--clear-calendar", action="store_true")
+    schedule_cmd.add_argument("--calendar-day-type", choices=["workday", "restday"])
 
-    a = ap.parse_args(argv)
-    if a.cmd == "send":
-        return cmd_send(a)
-    if a.cmd == "history":
+    args = parser.parse_args(argv)
+    if args.cmd == "send":
+        return cmd_send(args)
+    if args.cmd == "history":
         req = {"tool": "history"}
-        if a.limit is not None:
-            req["limit"] = a.limit
-        if a.scope:
-            req["scope"] = a.scope
-        if a.with_card_json:
+        if args.limit is not None:
+            req["limit"] = args.limit
+        if args.scope:
+            req["scope"] = args.scope
+        if args.with_card_json:
             req["withCardJson"] = True
         return run_tool(req)
-    if a.cmd == "quoted":
-        return run_tool({"tool": "quoted", "messageId": a.message_id, **({"raw": True} if a.raw else {})})
-    if a.cmd == "bots":
+    if args.cmd == "quoted":
+        return run_tool({"tool": "quoted", "messageId": args.message_id, **({"raw": True} if args.raw else {})})
+    if args.cmd == "bots":
         return run_tool({"tool": "bots.list"})
-    if a.cmd == "skill":
-        if a.action == "list":
+    if args.cmd == "skill":
+        if args.action == "list":
             return run_tool({"tool": "skill.list"})
-        if not a.name:
-            die(f"skill {a.action} needs a skill name")
-        if a.action == "read":
-            if not a.path:
+        if not args.name:
+            die(f"skill {args.action} needs a skill name")
+        if args.action == "read":
+            if not args.path:
                 die("skill read needs a resource path")
-            return run_tool({"tool": "skill.read", "name": a.name, "path": a.path})
-        return run_tool({"tool": f"skill.{a.action}", "name": a.name})
-    if a.action == "list":
+            return run_tool({"tool": "skill.read", "name": args.name, "path": args.path})
+        return run_tool({"tool": f"skill.{args.action}", "name": args.name})
+    if args.action == "list":
         return run_tool({"tool": "schedule.list"})
-    if a.action == "add":
-        if not a.schedule or not a.prompt:
+    if args.action == "add":
+        if not args.schedule or not args.prompt:
             die("schedule add needs --schedule and --prompt")
-        req = {"tool": "schedule.add", "schedule": a.schedule, "prompt": a.prompt}
-        for key, value in (("name", a.name), ("position", a.position), ("topicTitle", a.topic_title),
-                           ("model", a.model), ("reasoningEffort", a.reasoning_effort),
-                           ("calendar", a.calendar), ("calendarDayType", a.calendar_day_type)):
+        req = {"tool": "schedule.add", "schedule": args.schedule, "prompt": args.prompt}
+        for key, value in (("name", args.name), ("position", args.position), ("topicTitle", args.topic_title),
+                           ("model", args.model), ("reasoningEffort", args.reasoning_effort),
+                           ("calendar", args.calendar), ("calendarDayType", args.calendar_day_type)):
             if value:
                 req[key] = value
-        if a.follow_active:
+        if args.follow_active:
             req["followActive"] = True
-        if a.silent:
+        if args.silent:
             req["silent"] = True
         return run_tool(req)
-    if not a.task_id:
-        die(f"schedule {a.action} needs a task id")
-    req = {"tool": f"schedule.{a.action}", "taskId": a.task_id}
-    if a.action == "update":
-        if a.prompt:
-            req["prompt"] = a.prompt
-        if a.clear_calendar:
+    if not args.task_id:
+        die(f"schedule {args.action} needs a task id")
+    req = {"tool": f"schedule.{args.action}", "taskId": args.task_id}
+    if args.action == "update":
+        if args.prompt:
+            req["prompt"] = args.prompt
+        if args.clear_calendar:
             req["calendar"] = None
-        elif a.calendar:
-            req["calendar"] = a.calendar
-        if a.calendar_day_type:
-            req["calendarDayType"] = a.calendar_day_type
+        elif args.calendar:
+            req["calendar"] = args.calendar
+        if args.calendar_day_type:
+            req["calendarDayType"] = args.calendar_day_type
     return run_tool(req)
 
 

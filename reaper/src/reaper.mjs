@@ -79,7 +79,7 @@ export async function reap({ ledger, agentcore, ec2, config, now = Date.now(), l
     _aws: {
       Timestamp: now,
       CloudWatchMetrics: [{
-        Namespace: 'botmux-agentcore/Reaper',
+        Namespace: config.metricNamespace ?? 'botmux-agentcore/Reaper',
         Dimensions: [[]],
         Metrics: ['DeletedSessions', 'DeleteFailures', 'StaleActiveSessions', 'OrphanInstances', 'OrphanVolumes'].map(Name => ({ Name, Unit: 'Count' })),
       }],

@@ -129,6 +129,8 @@ def test_driver_exception_becomes_failure(tmp_path):
 
     events = run(main())
     assert events[-1]["type"] == "failure" and events[-1]["code"] == "driver_error"
+    # Shown in chat: the exception text ("boom") stays in the runtime log.
+    assert "boom" not in events[-1]["message"] and "RuntimeError" in events[-1]["message"]
 
 
 def test_turn_orphaned_by_restart_is_reported_ambiguous(tmp_path):
@@ -279,3 +281,18 @@ def test_interrupt_and_cancel_stop_the_turn_cleanly(tmp_path):
     assert r["cancelled"] is True
     # The driver's own cancelled failure, not a task cancellation.
     assert events[-1]["code"] == "interrupted" and events[-1]["status"] == "cancelled"
+
+
+def test_errors_reaching_the_caller_carry_no_exception_text(tmp_path, caplog):
+    class Leaky(FakeDriver):
+        def cli_version(self):
+            raise RuntimeError("detail arn:aws:iam::123:role/x /internal/path")
+
+    async def main():
+        svc = Service(tmp_path, Leaky())
+        return await svc.handle({"op": "hello", "botmuxSessionId": "s1"})
+
+    out = run(main())
+    assert out["error"]["code"] == "internal_error"
+    assert "RuntimeError" in out["error"]["message"] and "arn:" not in out["error"]["message"]
+    assert "arn:aws:iam::123:role/x" in caplog.text  # still available to operators

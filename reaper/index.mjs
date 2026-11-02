@@ -13,6 +13,8 @@ function config(env = process.env) {
     capacityProviderIds,
     retentionDays: Number(env.RETENTION_DAYS ?? 7),
     staleDays: Number(env.STALE_DAYS ?? 14),
+    // The stack's alarms watch this namespace (per deployment name prefix).
+    metricNamespace: env.METRIC_NAMESPACE || 'botmux-agentcore/Reaper',
   };
 }
 

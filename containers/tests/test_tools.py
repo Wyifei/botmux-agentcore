@@ -14,6 +14,8 @@ SHIM = ROOT / "common" / "bin" / "botmux"
 
 
 async def run_shim(socket_path, *args, turn_id="om_1", stdin=None):
+    # Test harness: runs this repo's own shim with the test interpreter and
+    # test-chosen arguments (argv list, no shell).
     proc = await asyncio.create_subprocess_exec(
         sys.executable, str(SHIM), *args,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
@@ -99,6 +101,7 @@ HELPER = ROOT / "common" / "bin" / "git-credential-botmux"
 
 
 async def run_helper(socket_path, stdin, turn_id="om_1"):
+    # Test harness: runs this repo's git credential helper (argv list, no shell).
     proc = await asyncio.create_subprocess_exec(
         sys.executable, str(HELPER), "get",
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,

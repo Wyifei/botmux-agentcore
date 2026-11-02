@@ -6,3 +6,5 @@ __pycache__/
 *.pyc
 cdk.out/
 node_modules/
+.holmes/
+.protoshield/
