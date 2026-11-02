@@ -33,7 +33,7 @@
 | provider | botmux 的 `remote-runner` 后端。botmux 为每个会话启动一个 provider 进程，由它把对话转给 AgentCore |
 | AgentCore Runtime | 每种 CLI 一个 runtime：`botmux_claude_code` 和 `botmux_codex`，各有自己的 capacity provider。每个话题一个会话，即一台 EC2 实例和一块 EBS 卷，卷上保存代码、对话记录和技能 |
 | Gateway | 给 Claude 提供 GitHub 和 Registry 两组 MCP 工具。有写权限的 GitHub token 只放在 Gateway 里，不进容器 |
-| Agent Registry | 存放审批过的技能和 MCP 目录。已审批的技能每轮自动装进 Claude Code |
+| Agent Registry | 存放审批过的技能。已审批的技能每轮自动装进 Claude Code 和 Codex；agent 也能通过 Gateway 上的 Registry 工具搜索和读取这些技能 |
 | 回收记录表 + 回收 Lambda | 记录每个会话的状态，会话关闭满 7 天后删除它的实例和卷 |
 
 ## 能做什么
