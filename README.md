@@ -158,7 +158,9 @@ python3 deploy.py --dry-run   # 只预览 cdk.json 会改哪些项，不写入�
 python3 deploy.py --yes       # 全部采用默认值
 ```
 
-向导依次完成：检查本机环境 → 创建或沿用两份 GitHub PAT（输入时不显示）→ 询问部署参数 → 写入 `cdk.json` → `npm ci`、bootstrap、部署。栈已存在时，如果改了会删除卷的参数，向导要求输入 `DELETE-VOLUMES` 才继续。
+向导依次完成：检查本机环境 → 两份 GitHub PAT → 询问部署参数 → 写入 `cdk.json` → `npm ci`、bootstrap、部署。
+
+PAT 这一步：GitHub 不提供创建 token 的 API，所以向导给出一个**权限已预填好**的 GitHub 链接（可以直接用浏览器打开），你只需选择仓库、点 Generate token，再把 token 粘贴回来（输入时不显示）。向导先用 GitHub API 验证 token，再自动在 AgentCore Identity 里创建凭证，并把 ARN 写进 `cdk.json`。token 默认 90 天过期；到期前重新运行向导，在"沿用现有 token"处选 `n` 即可换新，不用重新部署。栈已存在时，如果改了会删除卷的参数，向导要求输入 `DELETE-VOLUMES` 才继续。
 
 下面第 1–3 步是手工方式，向导做的就是这些。
 

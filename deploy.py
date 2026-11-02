@@ -25,15 +25,24 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+import webbrowser
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 CDK_DIR = ROOT / "infra" / "cdk"
 CDK_JSON = CDK_DIR / "cdk.json"
+# name, cdk.json key, what it is for, and the fine-grained permissions that
+# GitHub's token page is pre-filled with.
 PATS = [
-    ("botmux-github-pat", "githubPat", "读写 PAT（给 Gateway 的 GitHub 工具：Contents、Pull requests、Issues 读写）"),
-    ("botmux-github-readonly", "githubReadOnly", "只读 PAT（给容器里的 git clone / fetch / pull）"),
+    ("botmux-github-pat", "githubPat", "读写 PAT（给 Gateway 的 GitHub 工具：建分支、提交、开 PR）",
+     {"contents": "write", "pull_requests": "write", "issues": "write"}),
+    ("botmux-github-readonly", "githubReadOnly", "只读 PAT（给容器里的 git clone / fetch / pull）",
+     {"contents": "read"}),
 ]
+GITHUB_NEW_TOKEN = "https://github.com/settings/personal-access-tokens/new"
 # Changing these on a deployed stack replaces the capacity providers or the
 # runtimes, which deletes every topic's instance and volume.
 DESTRUCTIVE = ["namePrefix", "instanceTypes", "workspaceGiB", "instanceIdleSeconds"]
@@ -129,6 +138,45 @@ def aws(cmd: list[str], region: str | None = None):
     return True, json.loads(result.stdout) if result.stdout.strip() else {}
 
 
+def token_page(name: str, permissions: dict) -> str:
+    """GitHub's fine-grained token page with name, description, expiry and permissions pre-filled."""
+    query = {"name": name, "description": f"botmux AgentCore ({name})", "expires_in": "90", **permissions}
+    return f"{GITHUB_NEW_TOKEN}?{urllib.parse.urlencode(query)}"
+
+
+def github_login(token: str) -> str | None:
+    """The token's GitHub user, or None if GitHub rejects it."""
+    request = urllib.request.Request("https://api.github.com/user", headers={
+        "Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "User-Agent": "botmux-deploy"})
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            return json.load(response).get("login") or "?"
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            return None
+        die(f"验证 token 时 GitHub 返回 HTTP {e.code}")
+    except urllib.error.URLError as e:
+        die(f"连不上 api.github.com：{e.reason}")
+
+
+def new_token(name: str, permissions: dict) -> str:
+    """Send the user to a pre-filled token page, then read and verify the token."""
+    url = token_page(name, permissions)
+    say("    在 GitHub 生成这个 token：权限已预填好，只需选择仓库（Repository access），再点 Generate token。")
+    say(f"    {url}")
+    if sys.stdin.isatty() and ask_bool("    用浏览器打开这个链接", True):
+        webbrowser.open(url)
+    while True:
+        token = ask_secret("    粘贴生成的 token")
+        if not token:
+            die(f"{name} 必须提供")
+        login = github_login(token)
+        if login:
+            say(f"    token 有效（GitHub 用户 {login}）")
+            return token
+        say("    ✗ GitHub 拒绝了这个 token，请检查后重新粘贴")
+
+
 def put_api_key(name: str, api_key: str, region: str, verb: str) -> dict:
     """Create or update an API key credential provider; the key goes through a 0600 temp file."""
     with tempfile.TemporaryDirectory(prefix="botmux-deploy-") as tmp:
@@ -185,18 +233,15 @@ def main() -> None:
 
     step("2. GitHub PAT（存进 AgentCore Identity）")
     pats = {}
-    for name, key, what in PATS:
+    for name, key, what, permissions in PATS:
         say(f"  {name}：{what}")
         found, data = aws(["bedrock-agentcore-control", "get-api-key-credential-provider", "--name", name], region)
-        if found and not ask_bool("    已存在，沿用现有 token？选 n 则输入新 token 覆盖", True):
-            data = put_api_key(name, ask_secret("    新 token"), region, "update")
-            say("    已更新")
+        if found and not ask_bool("    Identity 里已有，沿用现有 token？选 n 则换一个新 token", True):
+            data = put_api_key(name, new_token(name, permissions), region, "update")
+            say("    已更新 Identity 里的 token")
         elif not found:
-            token = ask_secret("    token")
-            if not token:
-                die(f"{name} 必须提供")
-            data = put_api_key(name, token, region, "create")
-            say("    已创建")
+            data = put_api_key(name, new_token(name, permissions), region, "create")
+            say("    已在 Identity 里创建")
         pats[key] = {"providerArn": data["credentialProviderArn"], "secretArn": data["apiKeySecretArn"]["secretArn"]}
 
     step("3. 部署参数")
