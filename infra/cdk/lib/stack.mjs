@@ -37,8 +37,42 @@ const { ContainerBuildProject, ContainerImageBuilder, ContainerRepository } = cr
 
 const REPO_ROOT = fileURLToPath(new URL('../../../', import.meta.url));
 
-export const RUNTIME_NAME = 'botmux_claude_code';
-export const CODEX_RUNTIME_NAME = 'botmux_codex';
+// Sessions are capped at 14 days, the AgentCore maximum.
+const MAX_LIFETIME_SECONDS = 14 * 24 * 3600;
+// Each session's EBS volume, mounted where the containers keep their state.
+const WORKSPACE_VOLUME = 'workspace';
+const WORKSPACE_MOUNT = '/mnt/workspace';
+// The managed operator policy only passes instance roles with this name prefix.
+const INSTANCE_ROLE_PREFIX = 'AmazonBedrockAgentCoreCapacityProviderDefaultInstanceRole-';
+
+/**
+ * Every fixed physical name, derived from one deployment prefix
+ * (botmux:namePrefix), so a second deployment in the same account and region
+ * can pick another prefix instead of colliding. The default 'botmux'
+ * reproduces the names of existing deployments exactly; renaming would
+ * replace the runtimes and capacity providers (deleting their sessions and
+ * volumes), so a deployment keeps its prefix for life.
+ */
+export function resourceNames(prefix = 'botmux') {
+  // Short and plain: it ends up in runtime names ([A-Za-z0-9_]), gateway
+  // names, log groups, and an IAM role name capped at 64 characters.
+  if (!/^[a-z][a-z0-9]{0,5}$/.test(prefix)) {
+    throw new Error(`botmux:namePrefix must be 1-6 lowercase letters or digits, starting with a letter (got ${prefix})`);
+  }
+  const root = `${prefix}-agentcore`;
+  return {
+    tag: root,
+    logRoot: `/${root}`,
+    metricNamespace: root,
+    registry: `${prefix}_registry`,
+    gateway: `${prefix}-gateway`,
+    // Existing deployments use the '-cdk' suffix; keep it for the default.
+    instanceRole: INSTANCE_ROLE_PREFIX + (prefix === 'botmux' ? 'cdk' : prefix),
+    ecrProject: prefix,
+    host: `${prefix}-host`,
+    runtime: { claude: `${prefix}_claude_code`, codex: `${prefix}_codex` },
+  };
+}
 
 const BACKEND_KINDS = { claude: ['anthropic'], codex: ['openai-responses'] };
 
@@ -47,24 +81,24 @@ const BACKEND_KINDS = { claude: ['anthropic'], codex: ['openai-responses'] };
  *   { url, kind, credentialProviderArn, credentialSecretArn, authHeader?, authPrefix? }
  * Unset (null) keeps Bedrock. The key's value is never part of the stack.
  */
-function modelBackendEnv(b) {
-  if (!b) return {};
+function modelBackendEnv(backend) {
+  if (!backend) return {};
   return {
-    BOTMUX_MODEL_BACKEND_URL: b.url,
-    BOTMUX_MODEL_BACKEND_KIND: b.kind,
-    BOTMUX_MODEL_BACKEND_CREDENTIAL: b.credentialProviderArn.split('/').pop(),
-    ...(b.authHeader ? { BOTMUX_MODEL_BACKEND_AUTH_HEADER: b.authHeader } : {}),
-    ...(b.authPrefix !== undefined ? { BOTMUX_MODEL_BACKEND_AUTH_PREFIX: b.authPrefix } : {}),
+    BOTMUX_MODEL_BACKEND_URL: backend.url,
+    BOTMUX_MODEL_BACKEND_KIND: backend.kind,
+    BOTMUX_MODEL_BACKEND_CREDENTIAL: backend.credentialProviderArn.split('/').pop(),
+    ...(backend.authHeader ? { BOTMUX_MODEL_BACKEND_AUTH_HEADER: backend.authHeader } : {}),
+    ...(backend.authPrefix !== undefined ? { BOTMUX_MODEL_BACKEND_AUTH_PREFIX: backend.authPrefix } : {}),
   };
 }
 
-export function validateModelBackend(agent, b) {
-  if (!b) return;
+export function validateModelBackend(agent, backend) {
+  if (!backend) return;
   for (const key of ['url', 'kind', 'credentialProviderArn', 'credentialSecretArn']) {
-    if (!b[key]) throw new Error(`botmux:${agent}ModelBackend.${key} is required`);
+    if (!backend[key]) throw new Error(`botmux:${agent}ModelBackend.${key} is required`);
   }
-  if (!/^https?:\/\//.test(b.url)) throw new Error(`botmux:${agent}ModelBackend.url must be an http(s) URL`);
-  if (!BACKEND_KINDS[agent].includes(b.kind)) {
+  if (!/^https?:\/\//.test(backend.url)) throw new Error(`botmux:${agent}ModelBackend.url must be an http(s) URL`);
+  if (!BACKEND_KINDS[agent].includes(backend.kind)) {
     throw new Error(`botmux:${agent}ModelBackend.kind must be ${BACKEND_KINDS[agent].join(' or ')} for ${agent}`);
   }
 }
@@ -72,10 +106,11 @@ export function validateModelBackend(agent, b) {
 export class BotmuxAgentCoreStack extends Stack {
   constructor(scope, id, props) {
     super(scope, id, props);
-    const c = props.config;
-    validateModelBackend('claude', c.claudeModelBackend);
-    validateModelBackend('codex', c.codexModelBackend);
-    Tags.of(this).add('project', 'botmux-agentcore');
+    const config = props.config;
+    const names = resourceNames(config.namePrefix);
+    validateModelBackend('claude', config.claudeModelBackend);
+    validateModelBackend('codex', config.codexModelBackend);
+    Tags.of(this).add('project', names.tag);
 
     // ── network ──────────────────────────────────────────────────────────
     const vpc = new ec2.Vpc(this, 'Vpc', {
@@ -93,30 +128,10 @@ export class BotmuxAgentCoreStack extends Stack {
     });
     const privateSubnets = vpc.selectSubnets({ subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS }).subnetIds;
 
-    // ── image ────────────────────────────────────────────────────────────
-    // Only the build context goes up (S3); CodeBuild builds and pushes the
-    // image, so deploys do not depend on the deploying machine's Docker or
-    // network. The image tag is the context's hash: a code change rolls the
-    // runtime. The build Lambda waits at most 14 minutes for CodeBuild.
-    // Each agent's image context leaves out the other agents' directories,
-    // so a change to one agent does not rebuild (and roll) another.
-    const imageSource = new s3Assets.Asset(this, 'ClaudeCodeImageSource', {
-      path: `${REPO_ROOT}containers`,
-      exclude: ['tests', '**/__pycache__', '**/.pytest_cache', 'codex'],
-    });
-    const imageRepo = new ContainerRepository(this, 'ClaudeCodeImageRepo', { projectName: 'botmux', name: 'claude-code' });
+    // ── images: built per agent in agentRuntime() ─────────────────────────
     const imageBuildProject = ContainerBuildProject.getOrCreate(this);
     // Optional toolchain parts shared by every agent image.
-    const imageBuildArgs = c.imageWithGradle ? { WITH_GRADLE: 'true' } : undefined;
-    imageBuildProject.grantPushTo(imageRepo.repository);
-    imageSource.grantRead(imageBuildProject.role);
-    const image = new ContainerImageBuilder(this, 'ClaudeCodeImage', {
-      buildProject: imageBuildProject,
-      sourceAsset: { asset: imageSource },
-      repository: imageRepo,
-      dockerfile: 'claude-code/Dockerfile',
-      buildArgs: imageBuildArgs,
-    });
+    const imageBuildArgs = config.imageWithGradle ? { WITH_GRADLE: 'true' } : undefined;
 
     // ── telemetry ────────────────────────────────────────────────────────
     const logKey = new kms.Key(this, 'LogKey', {
@@ -131,18 +146,14 @@ export class BotmuxAgentCoreStack extends Stack {
       conditions: {
         ArnLike: {
           'kms:EncryptionContext:aws:logs:arn': [
-            `arn:aws:logs:${this.region}:${this.account}:log-group:/botmux-agentcore/*`,
-            `arn:aws:logs:${this.region}:${this.account}:log-group:/aws/bedrock-agentcore/runtimes/${RUNTIME_NAME}-*`,
-            `arn:aws:logs:${this.region}:${this.account}:log-group:/aws/bedrock-agentcore/runtimes/${CODEX_RUNTIME_NAME}-*`,
+            `arn:aws:logs:${this.region}:${this.account}:log-group:${names.logRoot}/*`,
+            `arn:aws:logs:${this.region}:${this.account}:log-group:/aws/bedrock-agentcore/runtimes/${names.runtime.claude}-*`,
+            `arn:aws:logs:${this.region}:${this.account}:log-group:/aws/bedrock-agentcore/runtimes/${names.runtime.codex}-*`,
           ],
         },
       },
     }));
-    const retention = c.logRetentionDays;
-    const metricsLogGroup = new logs.LogGroup(this, 'CliMetricsLogs', {
-      logGroupName: '/botmux-agentcore/claude-code/emf',
-      encryptionKey: logKey, retention, removalPolicy: RemovalPolicy.DESTROY,
-    });
+    const retention = config.logRetentionDays;
 
     // ── IAM: capacity provider ───────────────────────────────────────────
     const agentcorePrincipal = conditions => new iam.ServicePrincipal('bedrock-agentcore.amazonaws.com', { conditions });
@@ -151,9 +162,8 @@ export class BotmuxAgentCoreStack extends Stack {
       description: 'AgentCore manages EC2 for the botmux capacity provider',
       managedPolicies: [iam.ManagedPolicy.fromAwsManagedPolicyName('BedrockAgentCoreRuntimeInstancesOperatorRolePolicy')],
     });
-    // The AWS managed operator policy only passes roles with this name prefix.
     // IAM names are case-insensitive and capped at 64 characters.
-    const instanceRoleName = 'AmazonBedrockAgentCoreCapacityProviderDefaultInstanceRole-cdk';
+    const instanceRoleName = names.instanceRole;
     const instanceRole = new iam.Role(this, 'InstanceRole', {
       roleName: instanceRoleName,
       assumedBy: new iam.ServicePrincipal('ec2.amazonaws.com'),
@@ -176,15 +186,12 @@ export class BotmuxAgentCoreStack extends Stack {
       }),
       description: 'botmux Claude Code runtime execution role',
     });
-    imageRepo.repository.grantPull(executionRole);
-    imageRepo.encryptionKey.grantDecrypt(executionRole);
     executionRole.addToPolicy(new iam.PolicyStatement({ actions: ['ecr:GetAuthorizationToken'], resources: ['*'] }));
     executionRole.addToPolicy(new iam.PolicyStatement({
       sid: 'RuntimeLogs',
       actions: ['logs:CreateLogGroup', 'logs:CreateLogStream', 'logs:PutLogEvents', 'logs:DescribeLogStreams'],
       resources: [runtimeLogGroups, `${runtimeLogGroups}:log-stream:*`],
     }));
-    metricsLogGroup.grantWrite(executionRole);
     executionRole.addToPolicy(new iam.PolicyStatement({
       sid: 'LogsDescribeAndSpanDestination',
       // Resource-level permissions are not supported for these actions.
@@ -223,7 +230,7 @@ export class BotmuxAgentCoreStack extends Stack {
     //              is injected by the Gateway, so it never enters the container.
     //   registry → this account's AWS Agent Registry (approved skills / MCPs).
     const registry = new agentregistry.CfnRegistry(this, 'Registry', {
-      name: 'botmux_registry',
+      name: names.registry,
       description: 'Skills and MCP servers approved for botmux coding agents',
       authorizerType: 'AWS_IAM',
     });
@@ -238,11 +245,11 @@ export class BotmuxAgentCoreStack extends Stack {
         `arn:aws:bedrock-agentcore:${this.region}:${this.account}:workload-identity-directory/default`,
         `arn:aws:bedrock-agentcore:${this.region}:${this.account}:workload-identity-directory/default/workload-identity/*`,
         `arn:aws:bedrock-agentcore:${this.region}:${this.account}:token-vault/default`,
-        c.githubPatProviderArn,
+        config.githubPatProviderArn,
       ],
     }));
     gatewayRole.addToPolicy(new iam.PolicyStatement({
-      sid: 'OutboundApiKeySecret', actions: ['secretsmanager:GetSecretValue'], resources: [c.githubPatSecretArn],
+      sid: 'OutboundApiKeySecret', actions: ['secretsmanager:GetSecretValue'], resources: [config.githubPatSecretArn],
     }));
     gatewayRole.addToPolicy(new iam.PolicyStatement({
       sid: 'RegistryMcp',
@@ -253,7 +260,7 @@ export class BotmuxAgentCoreStack extends Stack {
       resources: [registry.attrRegistryArn],
     }));
     const gateway = new agentcore.CfnGateway(this, 'Gateway', {
-      name: 'botmux-gateway',
+      name: names.gateway,
       description: 'MCP tools for botmux coding agents',
       protocolType: 'MCP',
       authorizerType: 'AWS_IAM',
@@ -262,7 +269,7 @@ export class BotmuxAgentCoreStack extends Stack {
     gateway.node.addDependency(gatewayRole);
     // The Gateway lists the target's tools when it is created, so the GitHub
     // target can only be deployed once a real PAT is in AgentCore Identity.
-    const githubTarget = c.githubTargetEnabled && new agentcore.CfnGatewayTarget(this, 'GithubTarget', {
+    const githubTarget = config.githubTargetEnabled && new agentcore.CfnGatewayTarget(this, 'GithubTarget', {
       gatewayIdentifier: gateway.attrGatewayIdentifier,
       name: 'github',
       description: "GitHub's hosted MCP server (repos, issues, pull requests)",
@@ -271,7 +278,7 @@ export class BotmuxAgentCoreStack extends Stack {
         credentialProviderType: 'API_KEY',
         credentialProvider: {
           apiKeyCredentialProvider: {
-            providerArn: c.githubPatProviderArn,
+            providerArn: config.githubPatProviderArn,
             credentialLocation: 'HEADER',
             credentialParameterName: 'Authorization',
             credentialPrefix: 'Bearer', // the Gateway adds the separating space
@@ -314,16 +321,16 @@ export class BotmuxAgentCoreStack extends Stack {
         `arn:aws:bedrock-agentcore:${this.region}:${this.account}:token-vault/default`,
         `arn:aws:bedrock-agentcore:${this.region}:${this.account}:workload-identity-directory/default`,
         `arn:aws:bedrock-agentcore:${this.region}:${this.account}:workload-identity-directory/default/workload-identity/*`,
-        c.githubReadOnlyProviderArn,
+        config.githubReadOnlyProviderArn,
       ],
     }));
     executionRole.addToPolicy(new iam.PolicyStatement({
-      sid: 'GitCloneTokenSecret', actions: ['secretsmanager:GetSecretValue'], resources: [c.githubReadOnlySecretArn],
+      sid: 'GitCloneTokenSecret', actions: ['secretsmanager:GetSecretValue'], resources: [config.githubReadOnlySecretArn],
     }));
     // Optional: a customer's own model backend per agent (url + API key in
     // AgentCore Identity). Only the container service fetches the key; the
     // CLI reaches the backend through the in-container proxy.
-    const backends = [c.claudeModelBackend, c.codexEnabled ? c.codexModelBackend : null].filter(Boolean);
+    const backends = [config.claudeModelBackend, config.codexEnabled ? config.codexModelBackend : null].filter(Boolean);
     if (backends.length) {
       executionRole.addToPolicy(new iam.PolicyStatement({
         sid: 'ModelBackendKey',
@@ -332,144 +339,70 @@ export class BotmuxAgentCoreStack extends Stack {
           `arn:aws:bedrock-agentcore:${this.region}:${this.account}:token-vault/default`,
           `arn:aws:bedrock-agentcore:${this.region}:${this.account}:workload-identity-directory/default`,
           `arn:aws:bedrock-agentcore:${this.region}:${this.account}:workload-identity-directory/default/workload-identity/*`,
-          ...backends.map(b => b.credentialProviderArn),
+          ...backends.map(backend => backend.credentialProviderArn),
         ],
       }));
       executionRole.addToPolicy(new iam.PolicyStatement({
         sid: 'ModelBackendKeySecret', actions: ['secretsmanager:GetSecretValue'],
-        resources: backends.map(b => b.credentialSecretArn),
+        resources: backends.map(backend => backend.credentialSecretArn),
       }));
     }
 
-    // ── compute ──────────────────────────────────────────────────────────
-    const capacityProvider = new agentcore.CfnCapacityProvider(this, 'CapacityProvider', {
-      name: `${RUNTIME_NAME}_cp`,
-      description: 'botmux Claude Code sessions (one EC2 instance per Lark topic)',
-      permissionsConfiguration: { capacityProviderOperatorRoleArn: operatorRole.roleArn },
-      computeConfiguration: {
-        ec2Configuration: {
-          launchTemplateSource: {
-            launchParameters: {
-              operatingSystem: 'LINUX_ARM64',
-              instanceRequirements: { allowedInstanceTypes: c.instanceTypes },
-              instanceProfileArn: instanceProfile.attrArn,
-              propagatedTags: { project: 'botmux-agentcore' },
-            },
-          },
-          vpcConfiguration: { subnets: privateSubnets, securityGroups: [securityGroup.securityGroupId] },
-          // idleInstanceTimeout is what actually stops the EC2 instance:
-          // StopRuntimeSession only restarts the container (spike S8).
-          lifecycleConfiguration: { idleInstanceTimeout: c.instanceIdleSeconds, maxLifetime: 1209600 },
-          volumes: [{ ebsConfiguration: { name: 'workspace', sizeGiB: c.workspaceGiB, volumeType: 'gp3', encrypted: true } }],
-        },
-      },
-    });
-    capacityProvider.node.addDependency(operatorRole);
-
-    const runtime = new agentcore.CfnRuntime(this, 'Runtime', {
-      agentRuntimeName: RUNTIME_NAME,
-      description: 'botmux remote runner: Claude Code via the Claude Agent SDK',
-      roleArn: executionRole.roleArn,
-      agentRuntimeArtifact: { containerConfiguration: { containerUri: image.containerUri } },
-      capacityProviderConfiguration: { capacityProviderArn: capacityProvider.attrArn },
-      lifecycleConfiguration: { idleRuntimeSessionTimeout: c.sessionIdleSeconds, maxLifetime: 1209600 },
-      filesystemConfigurations: [{ capacityProviderVolume: { volumeName: 'workspace', mountPath: '/mnt/workspace' } }],
-      environmentVariables: {
+    // ── compute: one image, capacity provider and runtime per agent ─────
+    const shared = {
+      config, names, imageBuildProject, imageBuildArgs, executionRole, operatorRole, instanceProfile,
+      privateSubnets, securityGroup, logKey, retention,
+      // The role's policies must exist before AgentCore validates image access.
+      dependsOn: [executionRole, registryTarget, ...(githubTarget ? [githubTarget] : [])],
+      // Same Gateway, Registry and Identity for every agent.
+      env: {
         UNIFIED_TRACES_DESTINATION_ENABLED: 'true',
-        BOTMUX_CLAUDE_MODEL: c.model,
-        BOTMUX_METRICS_LOG_GROUP: metricsLogGroup.logGroupName,
         BOTMUX_GATEWAY_URL: gateway.attrGatewayUrl,
         BOTMUX_REGISTRY_ID: registry.attrRegistryId,
-        BOTMUX_GIT_CLONE_PROVIDER: c.githubReadOnlyProviderArn.split('/').pop(),
-        ...modelBackendEnv(c.claudeModelBackend),
+        BOTMUX_GIT_CLONE_PROVIDER: config.githubReadOnlyProviderArn.split('/').pop(),
       },
+    };
+    // The construct ids are those of the first deployments: they are the
+    // CloudFormation logical ids, and changing them would replace resources.
+    const { capacityProvider, runtime } = this.agentRuntime(shared, {
+      ids: { source: 'ClaudeCodeImageSource', repo: 'ClaudeCodeImageRepo', image: 'ClaudeCodeImage',
+        metrics: 'CliMetricsLogs', capacityProvider: 'CapacityProvider', runtime: 'Runtime', logGroup: '' },
+      runtimeName: names.runtime.claude,
+      containerDir: 'claude-code', otherAgentDirs: ['codex'],
+      cpDescription: 'botmux Claude Code sessions (one EC2 instance per Lark topic)',
+      runtimeDescription: 'botmux remote runner: Claude Code via the Claude Agent SDK',
+      compute: { instanceTypes: config.instanceTypes, workspaceGiB: config.workspaceGiB,
+        instanceIdleSeconds: config.instanceIdleSeconds },
+      env: { BOTMUX_CLAUDE_MODEL: config.model, ...modelBackendEnv(config.claudeModelBackend) },
     });
-    // The role's policies must exist before AgentCore validates image access.
-    runtime.node.addDependency(executionRole);
-    runtime.node.addDependency(registryTarget);
-    if (githubTarget) runtime.node.addDependency(githubTarget);
 
-    this.pinRuntimeLogGroup('', runtime, logKey, retention);
-
-    // ── codex (optional): its own image, capacity provider and runtime ──
-    // Same container service, provider protocol, Gateway, Registry, Identity
-    // and execution role as Claude Code; only the driver and the model differ.
-    // Codex calls OpenAI models through Bedrock's OpenAI-compatible endpoint
+    // Codex (optional): same container service, provider protocol, Gateway,
+    // Registry, Identity and execution role; only the driver and model differ.
+    // It calls OpenAI models through Bedrock's OpenAI-compatible endpoint
     // (bedrock-mantle) in codexModelRegion, which may differ from the stack's.
     let codex = null;
-    if (c.codexEnabled) {
-      const codexSource = new s3Assets.Asset(this, 'CodexImageSource', {
-        path: `${REPO_ROOT}containers`,
-        exclude: ['tests', '**/__pycache__', '**/.pytest_cache', 'claude-code'],
-      });
-      const codexRepo = new ContainerRepository(this, 'CodexImageRepo', { projectName: 'botmux', name: 'codex' });
-      imageBuildProject.grantPushTo(codexRepo.repository);
-      codexSource.grantRead(imageBuildProject.role);
-      const codexImage = new ContainerImageBuilder(this, 'CodexImage', {
-        buildProject: imageBuildProject,
-        sourceAsset: { asset: codexSource },
-        repository: codexRepo,
-        dockerfile: 'codex/Dockerfile',
-        buildArgs: imageBuildArgs,
-      });
-      codexRepo.repository.grantPull(executionRole);
-      codexRepo.encryptionKey.grantDecrypt(executionRole);
-      const codexMetrics = new logs.LogGroup(this, 'CodexMetricsLogs', {
-        logGroupName: '/botmux-agentcore/codex/emf',
-        encryptionKey: logKey, retention, removalPolicy: RemovalPolicy.DESTROY,
-      });
-      codexMetrics.grantWrite(executionRole);
+    if (config.codexEnabled) {
       executionRole.addToPolicy(new iam.PolicyStatement({
         // bedrock-mantle checks its own actions, not bedrock:InvokeModel.
         sid: 'BedrockMantle',
         actions: ['bedrock-mantle:CreateInference', 'bedrock-mantle:GetProject', 'bedrock-mantle:ListProjects', 'bedrock-mantle:ListTagsForResources'],
         resources: ['*'],
       }));
-      const codexCp = new agentcore.CfnCapacityProvider(this, 'CodexCapacityProvider', {
-        name: `${CODEX_RUNTIME_NAME}_cp`,
-        description: 'botmux Codex sessions (one EC2 instance per Lark topic)',
-        permissionsConfiguration: { capacityProviderOperatorRoleArn: operatorRole.roleArn },
-        computeConfiguration: {
-          ec2Configuration: {
-            launchTemplateSource: {
-              launchParameters: {
-                operatingSystem: 'LINUX_ARM64',
-                instanceRequirements: { allowedInstanceTypes: c.codexInstanceTypes },
-                instanceProfileArn: instanceProfile.attrArn,
-                propagatedTags: { project: 'botmux-agentcore' },
-              },
-            },
-            vpcConfiguration: { subnets: privateSubnets, securityGroups: [securityGroup.securityGroupId] },
-            lifecycleConfiguration: { idleInstanceTimeout: c.codexInstanceIdleSeconds, maxLifetime: 1209600 },
-            volumes: [{ ebsConfiguration: { name: 'workspace', sizeGiB: c.codexWorkspaceGiB, volumeType: 'gp3', encrypted: true } }],
-          },
+      codex = this.agentRuntime(shared, {
+        ids: { source: 'CodexImageSource', repo: 'CodexImageRepo', image: 'CodexImage',
+          metrics: 'CodexMetricsLogs', capacityProvider: 'CodexCapacityProvider', runtime: 'CodexRuntime', logGroup: 'Codex' },
+        runtimeName: names.runtime.codex,
+        containerDir: 'codex', otherAgentDirs: ['claude-code'],
+        cpDescription: 'botmux Codex sessions (one EC2 instance per Lark topic)',
+        runtimeDescription: 'botmux remote runner: Codex CLI (codex exec --json)',
+        compute: { instanceTypes: config.codexInstanceTypes, workspaceGiB: config.codexWorkspaceGiB,
+          instanceIdleSeconds: config.codexInstanceIdleSeconds },
+        env: {
+          BOTMUX_CODEX_MODEL: config.codexModel,
+          BOTMUX_CODEX_MODEL_REGION: config.codexModelRegion,
+          ...modelBackendEnv(config.codexModelBackend),
         },
       });
-      codexCp.node.addDependency(operatorRole);
-      const codexRuntime = new agentcore.CfnRuntime(this, 'CodexRuntime', {
-        agentRuntimeName: CODEX_RUNTIME_NAME,
-        description: 'botmux remote runner: Codex CLI (codex exec --json)',
-        roleArn: executionRole.roleArn,
-        agentRuntimeArtifact: { containerConfiguration: { containerUri: codexImage.containerUri } },
-        capacityProviderConfiguration: { capacityProviderArn: codexCp.attrArn },
-        lifecycleConfiguration: { idleRuntimeSessionTimeout: c.sessionIdleSeconds, maxLifetime: 1209600 },
-        filesystemConfigurations: [{ capacityProviderVolume: { volumeName: 'workspace', mountPath: '/mnt/workspace' } }],
-        environmentVariables: {
-          UNIFIED_TRACES_DESTINATION_ENABLED: 'true',
-          BOTMUX_CODEX_MODEL: c.codexModel,
-          BOTMUX_CODEX_MODEL_REGION: c.codexModelRegion,
-          BOTMUX_METRICS_LOG_GROUP: codexMetrics.logGroupName,
-          BOTMUX_GATEWAY_URL: gateway.attrGatewayUrl,
-          BOTMUX_REGISTRY_ID: registry.attrRegistryId,
-          BOTMUX_GIT_CLONE_PROVIDER: c.githubReadOnlyProviderArn.split('/').pop(),
-          ...modelBackendEnv(c.codexModelBackend),
-        },
-      });
-      codexRuntime.node.addDependency(executionRole);
-      codexRuntime.node.addDependency(registryTarget);
-      if (githubTarget) codexRuntime.node.addDependency(githubTarget);
-      this.pinRuntimeLogGroup('Codex', codexRuntime, logKey, retention);
-      codex = { runtime: codexRuntime, capacityProvider: codexCp };
     }
     const capacityProviders = [capacityProvider, ...(codex ? [codex.capacityProvider] : [])];
     const runtimes = [runtime, ...(codex ? [codex.runtime] : [])];
@@ -482,7 +415,6 @@ export class BotmuxAgentCoreStack extends Stack {
       // Losing the ledger would make deleted sessions look resumable (S10).
       removalPolicy: RemovalPolicy.RETAIN,
     });
-    const capacityProviderArn = capacityProvider.attrArn;
     const reaper = new lambda.Function(this, 'Reaper', {
       runtime: lambda.Runtime.NODEJS_22_X,
       architecture: lambda.Architecture.ARM_64,
@@ -494,8 +426,9 @@ export class BotmuxAgentCoreStack extends Stack {
       environment: {
         LEDGER_TABLE: ledger.tableName,
         CAPACITY_PROVIDER_IDS: Fn.join(',', capacityProviders.map(cp => cp.attrCapacityProviderId)),
-        RETENTION_DAYS: String(c.retentionDays),
-        STALE_DAYS: String(c.staleDays),
+        RETENTION_DAYS: String(config.retentionDays),
+        STALE_DAYS: String(config.staleDays),
+        METRIC_NAMESPACE: `${names.metricNamespace}/Reaper`,
       },
       description: 'Reclaims AgentCore sessions closed beyond retention; reports orphans',
     });
@@ -513,7 +446,7 @@ export class BotmuxAgentCoreStack extends Stack {
     });
     for (const metricName of ['OrphanInstances', 'OrphanVolumes', 'DeleteFailures']) {
       new cloudwatch.Alarm(this, `Reaper${metricName}Alarm`, {
-        metric: new cloudwatch.Metric({ namespace: 'botmux-agentcore/Reaper', metricName, statistic: 'Maximum', period: Duration.hours(1) }),
+        metric: new cloudwatch.Metric({ namespace: `${names.metricNamespace}/Reaper`, metricName, statistic: 'Maximum', period: Duration.hours(1) }),
         threshold: 0,
         comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
         evaluationPeriods: 1,
@@ -560,7 +493,90 @@ export class BotmuxAgentCoreStack extends Stack {
       new CfnOutput(this, 'CodexCapacityProviderId', { value: codex.capacityProvider.attrCapacityProviderId });
     }
 
-    if (c.hostEnabled) this.botmuxHost({ vpc, c, providerPolicy, runtimeArn, capacityProvider, ledger });
+    if (config.hostEnabled) this.botmuxHost({ vpc, config, names, providerPolicy });
+  }
+
+  /**
+   * One agent: its image (built by CodeBuild), metrics log group, capacity
+   * provider and runtime, plus the runtime log group's retention and key.
+   * `shared` holds what every agent uses; `agent` the per-agent differences,
+   * including the construct ids that keep existing logical ids stable.
+   */
+  agentRuntime(shared, agent) {
+    const { config, names, imageBuildProject, imageBuildArgs, executionRole, operatorRole, instanceProfile,
+      privateSubnets, securityGroup, logKey, retention } = shared;
+    const { ids, compute } = agent;
+
+    // Only the build context goes up (S3); CodeBuild builds and pushes the
+    // image, so deploys do not depend on the deploying machine's Docker or
+    // network. The image tag is the context's hash: a code change rolls the
+    // runtime. The build Lambda waits at most 14 minutes for CodeBuild. The
+    // context leaves out the other agents' directories, so a change to one
+    // agent does not rebuild (and roll) another.
+    const source = new s3Assets.Asset(this, ids.source, {
+      path: `${REPO_ROOT}containers`,
+      exclude: ['tests', '**/__pycache__', '**/.pytest_cache', ...agent.otherAgentDirs],
+    });
+    const repo = new ContainerRepository(this, ids.repo, { projectName: names.ecrProject, name: agent.containerDir });
+    imageBuildProject.grantPushTo(repo.repository);
+    source.grantRead(imageBuildProject.role);
+    const image = new ContainerImageBuilder(this, ids.image, {
+      buildProject: imageBuildProject,
+      sourceAsset: { asset: source },
+      repository: repo,
+      dockerfile: `${agent.containerDir}/Dockerfile`,
+      buildArgs: imageBuildArgs,
+    });
+    repo.repository.grantPull(executionRole);
+    repo.encryptionKey.grantDecrypt(executionRole);
+
+    const metrics = new logs.LogGroup(this, ids.metrics, {
+      logGroupName: `${names.logRoot}/${agent.containerDir}/emf`,
+      encryptionKey: logKey, retention, removalPolicy: RemovalPolicy.DESTROY,
+    });
+    metrics.grantWrite(executionRole);
+
+    const capacityProvider = new agentcore.CfnCapacityProvider(this, ids.capacityProvider, {
+      name: `${agent.runtimeName}_cp`,
+      description: agent.cpDescription,
+      permissionsConfiguration: { capacityProviderOperatorRoleArn: operatorRole.roleArn },
+      computeConfiguration: {
+        ec2Configuration: {
+          launchTemplateSource: {
+            launchParameters: {
+              operatingSystem: 'LINUX_ARM64',
+              instanceRequirements: { allowedInstanceTypes: compute.instanceTypes },
+              instanceProfileArn: instanceProfile.attrArn,
+              propagatedTags: { project: names.tag },
+            },
+          },
+          vpcConfiguration: { subnets: privateSubnets, securityGroups: [securityGroup.securityGroupId] },
+          // idleInstanceTimeout is what actually stops the EC2 instance:
+          // StopRuntimeSession only restarts the container (spike S8).
+          lifecycleConfiguration: { idleInstanceTimeout: compute.instanceIdleSeconds, maxLifetime: MAX_LIFETIME_SECONDS },
+          volumes: [{ ebsConfiguration: { name: WORKSPACE_VOLUME, sizeGiB: compute.workspaceGiB, volumeType: 'gp3', encrypted: true } }],
+        },
+      },
+    });
+    capacityProvider.node.addDependency(operatorRole);
+
+    const runtime = new agentcore.CfnRuntime(this, ids.runtime, {
+      agentRuntimeName: agent.runtimeName,
+      description: agent.runtimeDescription,
+      roleArn: executionRole.roleArn,
+      agentRuntimeArtifact: { containerConfiguration: { containerUri: image.containerUri } },
+      capacityProviderConfiguration: { capacityProviderArn: capacityProvider.attrArn },
+      lifecycleConfiguration: { idleRuntimeSessionTimeout: config.sessionIdleSeconds, maxLifetime: MAX_LIFETIME_SECONDS },
+      filesystemConfigurations: [{ capacityProviderVolume: { volumeName: WORKSPACE_VOLUME, mountPath: WORKSPACE_MOUNT } }],
+      environmentVariables: {
+        ...shared.env,
+        BOTMUX_METRICS_LOG_GROUP: metrics.logGroupName,
+        ...agent.env,
+      },
+    });
+    for (const dependency of shared.dependsOn) runtime.node.addDependency(dependency);
+    this.pinRuntimeLogGroup(ids.logGroup, runtime, logKey, retention);
+    return { runtime, capacityProvider };
   }
 
   /**
@@ -622,7 +638,7 @@ export class BotmuxAgentCoreStack extends Stack {
    *   so it must never be replaced by accident: the AMI is pinned in
    *   cdk.context.json and API termination is disabled.
    */
-  botmuxHost({ vpc, c, providerPolicy, runtimeArn, capacityProvider, ledger }) {
+  botmuxHost({ vpc, config, names, providerPolicy }) {
     const transfer = new s3.Bucket(this, 'HostTransferBucket', {
       blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
       encryption: s3.BucketEncryption.S3_MANAGED,
@@ -668,7 +684,7 @@ export class BotmuxAgentCoreStack extends Stack {
       `TRANSFER_BUCKET=${transfer.bucketName}`,
       `AWS_REGION=${this.region}`,
       `STACK_NAME=${this.stackName}`,
-      `BOTMUX_VERSION=${c.botmuxVersion}`,
+      `BOTMUX_VERSION=${config.botmuxVersion}`,
       'ENV',
       `aws s3 cp --region ${this.region} s3://${transfer.bucketName}/host/bootstrap.sh /tmp/bootstrap.sh`,
       'bash /tmp/bootstrap.sh',
@@ -677,7 +693,7 @@ export class BotmuxAgentCoreStack extends Stack {
     const instance = new ec2.Instance(this, 'BotmuxHost', {
       vpc,
       vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
-      instanceType: new ec2.InstanceType(c.hostInstanceType),
+      instanceType: new ec2.InstanceType(config.hostInstanceType),
       // Pinned (cdk.context.json): a newer AMI must not replace the host.
       machineImage: ec2.MachineImage.latestAmazonLinux2023({ cpuType: ec2.AmazonLinuxCpuType.ARM_64, cachedInContext: true }),
       role,
@@ -685,9 +701,9 @@ export class BotmuxAgentCoreStack extends Stack {
       userData,
       requireImdsv2: true,
       disableApiTermination: true,
-      blockDevices: [{ deviceName: '/dev/xvda', volume: ec2.BlockDeviceVolume.ebs(c.hostVolumeGiB, { volumeType: ec2.EbsDeviceVolumeType.GP3, encrypted: true }) }],
+      blockDevices: [{ deviceName: '/dev/xvda', volume: ec2.BlockDeviceVolume.ebs(config.hostVolumeGiB, { volumeType: ec2.EbsDeviceVolumeType.GP3, encrypted: true }) }],
     });
-    Tags.of(instance).add('Name', 'botmux-host');
+    Tags.of(instance).add('Name', names.host);
     // User data installs the provider and host scripts from the bucket on first boot.
     instance.node.addDependency(providerCode, hostScripts);
 

@@ -39,12 +39,24 @@ def test_non_empty_project_is_not_overwritten(tmp_path):
     assert (project / "notes.txt").read_text() == "keep me"
 
 
-def test_missing_workload_token_and_token_errors_are_reported(tmp_path):
+def test_missing_workload_token_and_token_errors_are_reported(tmp_path, caplog):
     out = run(ensure_cloned(tmp_path / "project", {"url": "acme/app"}, None))
     assert out["status"] == "failed" and "runtimeUserId" in out["error"]
 
     async def broken(_provider):
-        raise RuntimeError("AccessDenied")
+        raise RuntimeError("AccessDenied on arn:aws:bedrock-agentcore:region:123:token-vault/x")
 
     out = run(ensure_cloned(tmp_path / "project", {"url": "acme/app"}, broken))
-    assert out["status"] == "failed" and "AccessDenied" in out["error"]
+    # The response crosses to the caller: class name only, details in the log.
+    assert out["status"] == "failed" and "RuntimeError" in out["error"]
+    assert "AccessDenied" not in out["error"] and "arn:" not in out["error"]
+    assert "AccessDenied" in caplog.text
+
+
+def test_repository_specs_that_could_become_git_options_are_rejected():
+    for bad in ["-oProxyCommand=x/y", "acme/-app", "https://github.com/acme/app --upload-pack=x",
+                "https://github.com.evil/acme/app", "https://github.com/acme/app/extra"]:
+        assert normalize_repository({"url": bad}) is None, bad
+    assert normalize_repository({"url": "acme/app", "branch": "--orphan"}) is None
+    assert normalize_repository({"url": "https://github.com/acme/app.git/", "branch": "feat/x-1"}) == \
+        {"url": "https://github.com/acme/app.git/", "branch": "feat/x-1"}

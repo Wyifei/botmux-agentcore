@@ -196,6 +196,8 @@ provider 用宿主机的默认凭证链（`@aws-sdk/credential-provider-node`）
 
 AgentCore 把每次 `InvokeAgentRuntime` 交给 `app.py` 的入口，`Service.handle` 按 `op` 分发（`common/botmux_container/service.py`）。成功的响应是 `{ok: true, bootId, …}`，失败是 `{ok: false, error: {code, message}}`，provider 把后者当作 `ContainerOpError`，不重试。
 
+错误信息会显示到飞书里，所以只放错误码和通用说明，最多带上异常类名；原始异常、git 或 CLI 的 stderr 只写进运行时日志。容器内 `botmux` 命令收到的 `bridge_error` 也一样。provider 这一侧同理：`ContainerOpError` 的消息已经由容器处理过，原样转发；AWS SDK 或网络错误只把类名发给 botmux，完整错误写进 provider 日志。
+
 | op | 请求 | 响应 / 行为 |
 |---|---|---|
 | `hello` | `botmuxSessionId`、`expectExisting`、`repository?` | `agentKind`、`cliVersion`、`workspace`（`created` / `matched` / `lost`）、`repository`（clone 结果）。只有工作区不是 `lost` 时才会 clone |
@@ -370,7 +372,11 @@ CLI ──(占位 key)──▶ 127.0.0.1:8765 代理 ──(真实 key)──�
 
 ## 4. 基础设施
 
-一个 CDK 栈 `BotmuxAgentCore`（`infra/cdk/lib/stack.mjs`）。
+一个 CDK 栈 `BotmuxAgentCore`（`infra/cdk/lib/stack.mjs`）。栈名可以用 `botmux:stackName` 修改。
+
+- **资源命名**：所有固定的物理资源名都由 `resourceNames(botmux:namePrefix)` 拼出来，默认前缀是 `botmux`。默认前缀生成的名字和最早部署时完全一致。包括 runtime 和 capacity provider、Gateway、Registry、日志组、ECR 仓库、实例角色和实例配置文件，以及 Reaper 的指标命名空间。这样同一账号和区域里可以用不同的前缀部署多套而不冲突。前缀限制为 1–6 个小写字母或数字，因为实例角色名必须以 AWS 规定的前缀开头，而 IAM 名字最长 64 个字符。
+- **每个 agent 一组资源**：镜像、metrics 日志组、capacity provider、runtime 和运行时日志组都由 `agentRuntime()` 生成，Claude Code 和 Codex 各调用一次，只传入不同的部分。调用时显式传入最早部署时的构造 ID，所以 CloudFormation 的逻辑 ID 不变，已有资源不会被替换。重构时对比过默认配置下生成的模板：逻辑 ID 完全一致，capacity provider、runtime、Registry、Gateway 和各个角色的属性逐字节相同。
+
 
 | 部分 | 实现要点 |
 |---|---|

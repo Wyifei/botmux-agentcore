@@ -8,8 +8,8 @@ span (botmux_container/turn_trace.py).
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
+import logging
 import os
 import sys
 from pathlib import Path
@@ -31,6 +31,8 @@ from claude_agent_sdk import (
 from botmux_container import Emit, TurnRequest
 from botmux_container.model_proxy import PLACEHOLDER_KEY, ModelBackend
 from botmux_container.skills import sync_registry_skills
+
+log = logging.getLogger("botmux_container.claude")
 
 MAX_TOOL_TEXT = 4000
 # After a result, how long to wait for the CLI's next frame (more output, or
@@ -219,8 +221,10 @@ class ClaudeDriver:
         finally:
             turn.finishing = True
             self._turns.pop(req.turn_id, None)
-            with contextlib.suppress(Exception):
+            try:
                 await client.disconnect()
+            except Exception as e:  # noqa: BLE001 - the turn is over; a stuck CLI must not fail it
+                log.warning("turn %s: CLI disconnect failed: %s", req.turn_id, type(e).__name__, exc_info=True)
 
     async def _converse(self, req: TurnRequest, turn: "_Turn", emit: Emit) -> None:
         """Read responses until the turn is over, then emit one final/failure.
@@ -259,8 +263,11 @@ class ClaudeDriver:
                         continue
                     self._emit_message(msg, emit)
             finally:
-                with contextlib.suppress(Exception):
+                try:
                     await responses.aclose()
+                except Exception as e:  # noqa: BLE001 - closing the stream must not mask the turn's outcome
+                    log.warning("turn %s: closing the response stream failed: %s",
+                                req.turn_id, type(e).__name__, exc_info=True)
             if not got_result or turn.interrupted or turn.injected == 0 or turn.state == "idle":
                 break
         turn.finishing = True

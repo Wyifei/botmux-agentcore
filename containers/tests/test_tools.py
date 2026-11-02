@@ -14,6 +14,8 @@ SHIM = ROOT / "common" / "bin" / "botmux"
 
 
 async def run_shim(socket_path, *args, turn_id="om_1", stdin=None):
+    # Test harness: runs this repo's own shim with the test interpreter and
+    # test-chosen arguments (argv list, no shell).
     proc = await asyncio.create_subprocess_exec(
         sys.executable, str(SHIM), *args,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
@@ -99,6 +101,7 @@ HELPER = ROOT / "common" / "bin" / "git-credential-botmux"
 
 
 async def run_helper(socket_path, stdin, turn_id="om_1"):
+    # Test harness: runs this repo's git credential helper (argv list, no shell).
     proc = await asyncio.create_subprocess_exec(
         sys.executable, str(HELPER), "get",
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
@@ -131,3 +134,23 @@ def test_git_credential_helper_is_answered_locally_and_only_during_a_turn():
     assert asked == [{"protocol": "https", "host": "github.com"}]
     assert events == [], "credentials must never enter the turn's event log"
     assert other_turn[1] == "" and "no_active_turn" in other_turn[2]
+
+
+def test_bridge_errors_reach_the_cli_as_class_names_only(caplog):
+    def broken_emit(_event):
+        raise RuntimeError("AccessDenied on arn:aws:bedrock-agentcore:region:123:runtime/x")
+
+    async def main():
+        sock = os.path.join(tempfile.mkdtemp(), "t.sock")
+        bridge = ToolBridge({"om_1": broken_emit}.get, socket_path=sock)
+        await bridge.start()
+        try:
+            return await run_shim(sock, "send", "hi")
+        finally:
+            await bridge.stop()
+
+    code, out, err = asyncio.run(main())
+    assert code != 0
+    assert "RuntimeError" in out + err
+    assert "AccessDenied" not in out + err and "arn:" not in out + err
+    assert "AccessDenied" in caplog.text

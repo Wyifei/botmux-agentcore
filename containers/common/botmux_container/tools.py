@@ -85,7 +85,9 @@ class ToolBridge:
                 reply = await self.request(turn_id, kind, req["body"])
         except Exception as e:  # noqa: BLE001 - the shim must always get an answer
             log.exception("tool request failed")
-            reply = {"outcome": "unknown", "code": "bridge_error", "message": str(e)[:500]}
+            # The reply reaches the CLI (and possibly chat): class name only, details in the log.
+            reply = {"outcome": "unknown", "code": "bridge_error",
+                     "message": f"tool request failed ({type(e).__name__}); see the runtime log"}
         writer.write((json.dumps(reply, ensure_ascii=False) + "\n").encode())
         await writer.drain()
         writer.close()

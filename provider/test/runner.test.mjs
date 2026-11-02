@@ -394,6 +394,9 @@ test('poll outage beyond the give-up window ends the turn as ambiguous', async (
   const failure = h.of('failure').at(-1);
   assert.equal(failure.code, 'poll_unavailable');
   assert.equal(failure.status, 'ambiguous');
+  // Transport details stay in the provider log, not in chat.
+  assert.match(failure.message, /^AgentCore stopped answering polls \(Error\)/);
+  assert.doesNotMatch(failure.message, /ECONNRESET/);
 });
 
 test('detach waits for the active turn and never cancels remote work', async () => {

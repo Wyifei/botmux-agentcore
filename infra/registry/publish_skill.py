@@ -12,51 +12,64 @@ two skills with one name.
 import argparse
 import json
 import re
+import sys
 import time
 from pathlib import Path
 
 import boto3
+from botocore.exceptions import BotoCoreError, ClientError
 
 CDK_OUTPUTS = Path(__file__).resolve().parents[1] / "cdk" / "outputs.json"
+# A record stays CREATING/UPDATING for a few seconds; wait up to a minute.
+STATUS_POLLS = 30
+STATUS_POLL_INTERVAL_S = 2
 
 
 def frontmatter(text):
-    m = re.match(r"^---\n(.*?)\n---\n", text, re.S)
-    if not m:
+    match = re.match(r"^---\n(.*?)\n---\n", text, re.S)
+    if not match:
         raise SystemExit("SKILL.md needs YAML frontmatter with name and description")
-    fields = dict(re.findall(r"^(\w+):\s*(.+)$", m.group(1), re.M))
+    fields = dict(re.findall(r"^(\w+):\s*(.+)$", match.group(1), re.M))
     if "name" not in fields or "description" not in fields:
         raise SystemExit("frontmatter needs name and description")
     return fields
 
 
+def registry_id_from_outputs():
+    """RegistryId from infra/cdk/outputs.json (one stack, whatever its name)."""
+    stacks = json.loads(CDK_OUTPUTS.read_text())
+    if len(stacks) != 1:
+        raise SystemExit(f"{CDK_OUTPUTS} has {len(stacks)} stacks; pass --registry-id")
+    return next(iter(stacks.values()))["RegistryId"]
+
+
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("skill_md")
-    ap.add_argument("--registry-id")
-    ap.add_argument("--region", default="ap-northeast-1")
-    ap.add_argument("--repository")
-    ap.add_argument("--path")
-    ap.add_argument("--approve-record", help="only submit+approve an existing record id")
-    a = ap.parse_args()
-    registry_id = a.registry_id or json.loads(CDK_OUTPUTS.read_text())["BotmuxAgentCore"]["RegistryId"]
-    if a.approve_record:
-        ctl = boto3.client("agent-registry-control", region_name=a.region)
-        approve(ctl, registry_id, a.approve_record, Path(a.skill_md).parent.name)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("skill_md")
+    parser.add_argument("--registry-id")
+    parser.add_argument("--region", default="ap-northeast-1")
+    parser.add_argument("--repository")
+    parser.add_argument("--path")
+    parser.add_argument("--approve-record", help="only submit+approve an existing record id")
+    args = parser.parse_args()
+    registry_id = args.registry_id or registry_id_from_outputs()
+    if args.approve_record:
+        ctl = boto3.client("agent-registry-control", region_name=args.region)
+        approve(ctl, registry_id, args.approve_record, Path(args.skill_md).parent.name)
         return
-    text = Path(a.skill_md).read_text(encoding="utf-8")
+    text = Path(args.skill_md).read_text(encoding="utf-8")
     meta = frontmatter(text)
 
     definition = {}
-    if a.repository:
-        definition["repository"] = {"url": a.repository, "source": "github"}
-        if a.path:
-            definition["_meta"] = {"io.botmux/skill": {"path": a.path}}
+    if args.repository:
+        definition["repository"] = {"url": args.repository, "source": "github"}
+        if args.path:
+            definition["_meta"] = {"io.botmux/skill": {"path": args.path}}
     skill_descriptor = {"additionalData": {"skillMd": {"data": text}}}
     if definition:
         skill_descriptor.update({"data": json.dumps(definition), "dataSchemaVersion": "0.1.0"})
 
-    ctl = boto3.client("agent-registry-control", region_name=a.region)
+    ctl = boto3.client("agent-registry-control", region_name=args.region)
     fields = {
         "description": meta["description"][:1000],
         "descriptors": {"agentSkillsDefinition": skill_descriptor},
@@ -74,6 +87,8 @@ def main():
     else:
         rec = ctl.create_registry_record(registryId=registry_id, name=meta["name"], recordType="SKILL", **fields)
         record_id = rec["recordArn"].rsplit("/", 1)[1]
+    # If approval fails, this id is what --approve-record needs.
+    print(f"record {record_id} written; approving", file=sys.stderr)
     approve(ctl, registry_id, record_id, meta["name"])
 
 
@@ -89,8 +104,9 @@ def live_record(ctl, registry_id, name):
     matches, token = [], None
     while True:
         page = ctl.list_registry_records(registryId=registry_id, **({"nextToken": token} if token else {}))
-        matches += [r["recordId"] for r in page.get("registryRecords", [])
-                    if r.get("name") == name and r.get("recordType") == "SKILL" and r.get("status") != "DEPRECATED"]
+        matches += [record["recordId"] for record in page.get("registryRecords", [])
+                    if record.get("name") == name and record.get("recordType") == "SKILL"
+                    and record.get("status") != "DEPRECATED"]
         token = page.get("nextToken")
         if not token:
             break
@@ -100,11 +116,14 @@ def live_record(ctl, registry_id, name):
 
 
 def approve(ctl, registry_id, record_id, name):
-    for _ in range(30):
+    for _ in range(STATUS_POLLS):
         status = ctl.get_registry_record(registryId=registry_id, recordId=record_id)["status"]
         if status not in ("CREATING", "UPDATING"):
             break
-        time.sleep(2)
+        time.sleep(STATUS_POLL_INTERVAL_S)
+    else:
+        raise SystemExit(f"record {record_id} ({name}) is still {status} after "
+                         f"{STATUS_POLLS * STATUS_POLL_INTERVAL_S}s; re-run with --approve-record {record_id}")
     if status == "DRAFT":
         ctl.submit_registry_record_for_approval(registryId=registry_id, recordId=record_id)
     ctl.update_registry_record_status(registryId=registry_id, recordId=record_id, status="APPROVED",
@@ -113,4 +132,10 @@ def approve(ctl, registry_id, record_id, name):
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (ClientError, BotoCoreError) as e:
+        # A clean message instead of a traceback. A record created before the
+        # failure stays a draft; --approve-record <id> finishes it.
+        operation = getattr(e, "operation_name", None) or "AWS call"
+        raise SystemExit(f"{operation} failed: {e}") from None

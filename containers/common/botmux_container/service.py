@@ -134,8 +134,9 @@ class Service:
         except OpError as e:
             return _error(e.code, e.message)
         except Exception as e:  # noqa: BLE001 - the caller needs a structured error, not a 500
+            # The full exception is in the runtime log; the response says only what kind it was.
             log.exception("op %s failed", op)
-            return _error("internal_error", f"{type(e).__name__}: {e}"[:2000])
+            return _error("internal_error", f"op {op} failed ({type(e).__name__}); see the runtime log")
         return {"ok": True, "bootId": self.boot_id, **result}
 
     async def api_key(self, provider_name: str) -> str:
@@ -154,7 +155,8 @@ class Service:
         try:
             token = await self._fetch_token(git_read_provider())
         except Exception as e:  # noqa: BLE001 - git just sees no credential
-            return {"outcome": "failed", "code": "token_fetch_failed", "message": f"{type(e).__name__}: {e}"[:300]}
+            log.warning("git credential fetch failed: %s: %s", type(e).__name__, e)
+            return {"outcome": "failed", "code": "token_fetch_failed", "message": f"token fetch failed ({type(e).__name__})"}
         return {"outcome": "completed", "username": "x-access-token", "password": token}
 
     # ── ops ──────────────────────────────────────────────────────────────
@@ -265,8 +267,11 @@ class Service:
             emit({"type": "failure", "code": "cancelled", "message": "turn cancelled",
                   "status": "cancelled", "retryable": False})
         except Exception as e:  # noqa: BLE001 - every driver failure must reach the poller
+            # Shown to the user in chat: no exception text (it can carry ARNs,
+            # paths or command lines); operators find it by turn id in the log.
             log.exception("turn %s failed", req.turn_id)
-            emit({"type": "failure", "code": "driver_error", "message": str(e)[:2000],
+            emit({"type": "failure", "code": "driver_error",
+                  "message": f"the agent failed ({type(e).__name__}); see the runtime log for turn {req.turn_id}",
                   "status": "failed", "retryable": False})
         finally:
             self._emitters.pop(req.turn_id, None)

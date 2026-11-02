@@ -179,6 +179,7 @@ read -s GH_PAT && aws bedrock-agentcore-control create-api-key-credential-provid
 | 键 | 含义 | 默认值 |
 |---|---|---|
 | `botmux:account` / `botmux:region` | 部署目标 | `ap-northeast-1` |
+| `botmux:namePrefix` | 所有固定资源名的前缀（runtime、capacity provider、Gateway、Registry、日志组、ECR 仓库、实例角色），1–6 个小写字母或数字。**部署之后不要再改**：改了会替换 runtime 和 capacity provider，删除所有会话和卷 | `botmux` |
 | `botmux:instanceTypes` | AgentCore 实例规格 | `["m7g.large"]` |
 | `botmux:workspaceGiB` | 每个话题的卷大小 | `30` |
 | `botmux:instanceIdleSeconds` | 实例空闲多久后停止 | `1800` |
@@ -199,6 +200,7 @@ read -s GH_PAT && aws bedrock-agentcore-control create-api-key-credential-provid
 | `botmux:botmuxVersion` | 主机上安装的 botmux 版本，留空表示最新版 | `""` |
 
 - **`githubTargetEnabled`**：Gateway 创建 GitHub 目标时，会立刻用 PAT 列出 GitHub 的工具；如果 PAT 还是占位值，创建会失败。这种情况下可以先设为 `false` 部署，换成真实 token 后再改回 `true`。
+- **同一个账号和区域里部署第二套**：换一个 `botmux:namePrefix`，并用 `-c botmux:stackName=<另一个栈名>` 指定另一个栈名（默认是 `BotmuxAgentCore`），例如 `npx cdk deploy -c botmux:namePrefix=team2 -c botmux:stackName=BotmuxAgentCoreTeam2`。`namePrefix` 保持 `botmux` 时，所有资源名都和之前完全一样。
 - ⚠️ **`instanceTypes`、`workspaceGiB`、`instanceIdleSeconds` 只能在创建时设置。** 修改其中任何一个都会替换 capacity provider，并**删除所有话题的实例和卷**。
 
 ### 3. 部署
