@@ -305,7 +305,7 @@ loop:
 
 ### 3.10 Codex 驱动
 
-`containers/codex/codex_driver.py`。镜像（`containers/codex/Dockerfile`）和 Claude Code 的结构相同：一样的容器服务、otelcol、MCP 代理、`botmux` 命令和 git 凭证 helper。区别只有两点：CLI 换成固定版本、校验过 sha256 的 Codex 二进制（官方 musl 静态构建），以及 `CODEX_HOME=/mnt/workspace/.codex`。
+`containers/codex/codex_driver.py`。镜像（`containers/codex/Dockerfile`）和 Claude Code 的结构相同：一样的容器服务、otelcol、MCP 代理、`botmux` 命令和 git 凭证 helper。区别有三点：CLI 换成固定版本、校验过 sha256 的 Codex 二进制（官方 musl 静态构建）；还要装配套程序 `codex-code-mode-host`，因为 `gpt-6.1-terra` 这类模型会让 Codex 用 "code mode" 工具，没有它，每次工具调用都会以 `failed to spawn code-mode host` 失败，构建时会检查它是否存在；以及 `CODEX_HOME=/mnt/workspace/.codex`。
 
 **每轮一个进程**：第一轮运行 `codex exec --json`，之后每轮运行 `codex exec resume <thread_id>`。提示词从 stdin 传入，所以不受命令行参数长度的限制。固定参数：
 - `--dangerously-bypass-approvals-and-sandbox`：无人值守运行，实例本身就是隔离边界；

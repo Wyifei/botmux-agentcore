@@ -43,6 +43,14 @@ RUN curl -fsSL -o /tmp/codex.tar.gz \
     && echo "${CODEX_SHA256}  /tmp/codex.tar.gz" | sha256sum -c - \
     && mkdir /tmp/codex && tar -xzf /tmp/codex.tar.gz -C /tmp/codex \
     && install -m 755 "$(find /tmp/codex -type f -name 'codex*' | head -1)" /out/codex
+# Companion process Codex spawns for its "code mode" tools (models such as
+# gpt-6.1-terra use them); without it every shell tool call fails to start.
+ARG CODEX_CODE_MODE_HOST_SHA256=ac98d1f878e353a16cba711fd47bfef2f6c814109bdd819ee2b6b6d6a19701e7
+RUN curl -fsSL -o /tmp/cmh.tar.gz \
+      "https://github.com/openai/codex/releases/download/rust-v${CODEX_VERSION}/codex-code-mode-host-aarch64-unknown-linux-musl.tar.gz" \
+    && echo "${CODEX_CODE_MODE_HOST_SHA256}  /tmp/cmh.tar.gz" | sha256sum -c - \
+    && mkdir /tmp/cmh && tar -xzf /tmp/cmh.tar.gz -C /tmp/cmh \
+    && install -m 755 "$(find /tmp/cmh -type f -name 'codex-code-mode-host*' | head -1)" /out/codex-code-mode-host
 
 # ── JDK 8 (Debian 12 has no OpenJDK 8 package) ───────────────────────────
 FROM ${JDK_IMAGE} AS jdk
@@ -72,7 +80,7 @@ COPY --from=jdk /opt/java/openjdk /opt/java/openjdk
 COPY --from=fetch /out/maven /opt/maven
 COPY --from=fetch /out/gradle /opt/gradle
 COPY --from=fetch /out/otelcol-contrib /usr/local/bin/otelcol-contrib
-COPY --from=fetch /out/codex /usr/local/bin/codex
+COPY --from=fetch /out/codex /out/codex-code-mode-host /usr/local/bin/
 COPY --from=python /opt/app-venv /opt/app-venv
 COPY --from=python /opt/mcp-proxy /opt/mcp-proxy
 
@@ -109,7 +117,7 @@ RUN chmod +x /app/entrypoint.sh /usr/local/bin/botmux /usr/local/bin/git-credent
     && git config --system credential.https://github.com.helper botmux \
     && printf '%s\n' '# Login shells (bash -l, which Codex uses) reset PATH in /etc/profile.' \
          'export PATH=/opt/java/openjdk/bin:/opt/maven/bin:/opt/gradle/bin:$PATH' > /etc/profile.d/botmux-toolchain.sh \
-    && java -version && mvn -v && bash -lc 'java -version && mvn -v' >/dev/null && codex --version
+    && java -version && mvn -v && bash -lc 'java -version && mvn -v' >/dev/null && codex --version && test -x /usr/local/bin/codex-code-mode-host
 
 EXPOSE 8080
 ENTRYPOINT ["/app/entrypoint.sh"]

@@ -387,6 +387,19 @@ Registry ID 默认从 `infra/cdk/outputs.json` 读取。同名技能已经存在
 
 **做不到的**：模型在容器里运行的命令也能访问这个本地代理。它们拿不到 key，但可以用这个后端调用模型，所以要在后端那边设置限额。如果后端在公网上，最好再通过 VPC（PrivateLink 或对等连接）限制访问来源。
 
+**改了后端配置，只有新会话会生效**。容器的环境变量和 Codex 的配置在会话启动时就确定了，已经在运行的话题会继续用旧的配置，直到 `/close` 后开新话题。同理，删掉某个后端的 Identity 凭证后，仍在用这个后端的旧会话会因为取不到 key 而失败，也要 `/close`。
+
+**验证一个会话是不是走了自己的后端**：在新话题里让 agent 运行下面的命令。不要问模型"你通过什么访问模型"：它只能根据模型名去猜，而走自己的后端时模型名可能和 Bedrock 的完全一样。
+
+| CLI | 命令 | 走自己的后端时会看到 |
+|---|---|---|
+| Claude Code | `env \| grep -E "ANTHROPIC_BASE_URL\|ANTHROPIC_API_KEY\|CLAUDE_CODE_USE_BEDROCK\|BOTMUX_MODEL_BACKEND"` | `ANTHROPIC_BASE_URL=http://127.0.0.1:8765`、`ANTHROPIC_API_KEY=botmux-model-proxy`（占位 key）、`CLAUDE_CODE_USE_BEDROCK=0`、`BOTMUX_MODEL_BACKEND_URL=<你的后端>` |
+| Codex | `grep -E '^model\|base_url\|env_key' $CODEX_HOME/config.toml; env \| grep BOTMUX_MODEL` | `model_provider = "botmux-backend"`、`base_url = "http://127.0.0.1:8765"`、`BOTMUX_MODEL_BACKEND_URL=<你的后端>`、`BOTMUX_MODEL_PROXY_KEY=botmux-model-proxy` |
+
+两种情况下 agent 看到的都只是占位 key `botmux-model-proxy`，真实 key 只在容器服务进程的内存里。
+
+**已验证**：2026-11-02 用一个同时提供 Anthropic Messages 和 OpenAI Responses 接口的外部网关实测过，Claude Code 和 Codex 都能正常对话、执行命令、上报用量。真实 key 没有出现在 runtime 环境变量、CloudFormation 模板和 `cdk.out` 中，agent 运行的命令也只能看到占位 key（端到端测试的 `keycheck` 场景）。
+
 ### 在本机运行 botmux（不用 botmux 主机）
 
 1. 把 `botmux:hostEnabled` 设为 `false` 后部署。
@@ -470,6 +483,7 @@ E2E_SCENARIO=steer E2E_FULL=1 node test/e2e-agentcore.mjs
 | `repo` | 需要设置 `AGENTCORE_GIT_REPO`：仓库已 clone、技能已安装、GitHub MCP 工具可用 |
 | `git` | `git clone` 成功，`git push` 被拒绝 |
 | `java` | 新建一个 Java 8 的 Maven 项目（带 JUnit 测试），`mvn test` 通过 |
+| `keycheck` | 配置了自己的模型后端时：这一轮能正常完成，agent 运行的命令只能看到占位 key `botmux-model-proxy` |
 
 测 Codex 时，把 `AGENTCORE_RUNTIME_ARN` 和 `AGENTCORE_CAPACITY_PROVIDER_ID` 换成部署输出 `CodexRuntimeArn` 和 `CodexCapacityProviderId`。`steer` 场景只适用于 Claude Code。
 
