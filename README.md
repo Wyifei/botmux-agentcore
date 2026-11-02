@@ -143,7 +143,7 @@ Claude 的工作目录是 `/mnt/workspace/project`。配置了 `AGENTCORE_GIT_RE
 - 主机首次启动时，user data 会自动装好 botmux、Node 和 provider。
 
 需要人工完成的只有：
-- 运行部署向导，在 GitHub 上生成两份 PAT（部署第 1 步）；
+- 在 GitHub 上创建两份 PAT，运行部署向导时填入（部署第 1 步）；
 - 登录主机，运行 `botmux setup`，用飞书扫码创建应用（部署第 2 步）。
 
 ## 部署
@@ -160,7 +160,7 @@ python3 deploy.py
 
 向导会：
 1. 检查本机工具和 AWS 凭证；
-2. 准备两份 GitHub PAT：打开一个已预填权限的 GitHub 页面，你选好仓库、生成 token 后粘贴回来，向导验证后存进 AgentCore Identity；
+2. 填入两份 GitHub PAT：先在 GitHub 上创建好（权限见[前置条件](#其他账号)），运行时粘贴进来，输入时不显示。向导验证 token 后存进 AgentCore Identity；
 3. 逐项询问部署参数，直接回车即采用默认值，然后写入 `infra/cdk/cdk.json`。其中每种 CLI 都可以选模型来源：`bedrock`（选模型 ID）或 `own`（自有模型服务：填 URL、模型名和 key，key 存进 AgentCore Identity）；
 4. 安装依赖、首次部署时执行 bootstrap，然后部署。首次部署要创建 VPC、构建镜像、启动 botmux 主机，需要 20–40 分钟。
 
@@ -438,7 +438,7 @@ npx cdk deploy BotmuxAgentCore --outputs-file outputs.json
 
 ### 更换 GitHub token
 
-向导生成的 token 默认 90 天过期。到期前重新运行 `python3 deploy.py`，在"沿用现有 token"处选 `n`，粘贴新 token 即可，不用重新部署。
+token 过期前，在 GitHub 上创建新 token，然后重新运行 `python3 deploy.py`，在"沿用现有 token"处选 `n` 并粘贴新 token，不用重新部署。
 
 ## bot 配置参考
 
