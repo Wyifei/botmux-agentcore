@@ -196,6 +196,8 @@ provider 用宿主机的默认凭证链（`@aws-sdk/credential-provider-node`）
 
 AgentCore 把每次 `InvokeAgentRuntime` 交给 `app.py` 的入口，`Service.handle` 按 `op` 分发（`common/botmux_container/service.py`）。成功的响应是 `{ok: true, bootId, …}`，失败是 `{ok: false, error: {code, message}}`，provider 把后者当作 `ContainerOpError`，不重试。
 
+错误信息会显示到飞书里，所以只放错误码和通用说明，最多带上异常类名；原始异常、git 或 CLI 的 stderr 只写进运行时日志。容器内 `botmux` 命令收到的 `bridge_error` 也一样。provider 这一侧同理：`ContainerOpError` 的消息已经由容器处理过，原样转发；AWS SDK 或网络错误只把类名发给 botmux，完整错误写进 provider 日志。
+
 | op | 请求 | 响应 / 行为 |
 |---|---|---|
 | `hello` | `botmuxSessionId`、`expectExisting`、`repository?` | `agentKind`、`cliVersion`、`workspace`（`created` / `matched` / `lost`）、`repository`（clone 结果）。只有工作区不是 `lost` 时才会 clone |

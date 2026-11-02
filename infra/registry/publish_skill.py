@@ -12,12 +12,17 @@ two skills with one name.
 import argparse
 import json
 import re
+import sys
 import time
 from pathlib import Path
 
 import boto3
+from botocore.exceptions import BotoCoreError, ClientError
 
 CDK_OUTPUTS = Path(__file__).resolve().parents[1] / "cdk" / "outputs.json"
+# A record stays CREATING/UPDATING for a few seconds; wait up to a minute.
+STATUS_POLLS = 30
+STATUS_POLL_INTERVAL_S = 2
 
 
 def frontmatter(text):
@@ -82,6 +87,8 @@ def main():
     else:
         rec = ctl.create_registry_record(registryId=registry_id, name=meta["name"], recordType="SKILL", **fields)
         record_id = rec["recordArn"].rsplit("/", 1)[1]
+    # If approval fails, this id is what --approve-record needs.
+    print(f"record {record_id} written; approving", file=sys.stderr)
     approve(ctl, registry_id, record_id, meta["name"])
 
 
@@ -109,11 +116,14 @@ def live_record(ctl, registry_id, name):
 
 
 def approve(ctl, registry_id, record_id, name):
-    for _ in range(30):
+    for _ in range(STATUS_POLLS):
         status = ctl.get_registry_record(registryId=registry_id, recordId=record_id)["status"]
         if status not in ("CREATING", "UPDATING"):
             break
-        time.sleep(2)
+        time.sleep(STATUS_POLL_INTERVAL_S)
+    else:
+        raise SystemExit(f"record {record_id} ({name}) is still {status} after "
+                         f"{STATUS_POLLS * STATUS_POLL_INTERVAL_S}s; re-run with --approve-record {record_id}")
     if status == "DRAFT":
         ctl.submit_registry_record_for_approval(registryId=registry_id, recordId=record_id)
     ctl.update_registry_record_status(registryId=registry_id, recordId=record_id, status="APPROVED",
@@ -122,4 +132,10 @@ def approve(ctl, registry_id, record_id, name):
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (ClientError, BotoCoreError) as e:
+        # A clean message instead of a traceback. A record created before the
+        # failure stays a draft; --approve-record <id> finishes it.
+        operation = getattr(e, "operation_name", None) or "AWS call"
+        raise SystemExit(f"{operation} failed: {e}") from None

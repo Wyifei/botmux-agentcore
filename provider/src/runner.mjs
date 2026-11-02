@@ -67,6 +67,17 @@ function message(raw) {
   return text.length > MAX_MESSAGE ? `${text.slice(0, MAX_MESSAGE)}…` : text;
 }
 
+/**
+ * What chat may see of an error. Container errors (ContainerOpError) are
+ * already sanitized by the container; anything else (AWS SDK, network) can
+ * carry ARNs, account ids or endpoints, so only its class name goes out and
+ * the details stay in the provider log.
+ */
+function publicMessage(error, what) {
+  if (error instanceof ContainerOpError) return error.message;
+  return `${what} (${error?.name || 'Error'}); see the botmux provider log`;
+}
+
 function oneLine(text, max) {
   const flat = String(text ?? '').replace(/\s+/g, ' ').trim();
   return flat.length > max ? `${flat.slice(0, max)}…` : flat;
@@ -222,7 +233,8 @@ export class Runner {
     } catch (error) {
       this.log(`command ${command.type} failed: ${error?.stack ?? error}`);
       const code = error instanceof ContainerOpError ? error.code : (error?.name || 'agentcore_error');
-      this.fail(command, code, error?.message, { status: 'failed', retryable: !(error instanceof ContainerOpError) });
+      this.fail(command, code, publicMessage(error, `${command.type} failed`),
+        { status: 'failed', retryable: !(error instanceof ContainerOpError) });
     }
   }
 
@@ -419,7 +431,10 @@ export class Runner {
     this.renderScreen();
     turn.done = body(turn).catch(error => {
       this.log(`turn ${turn.turnId} crashed: ${error?.stack ?? error}`);
-      if (!turn.aborted) this.fail(null, 'provider_error', error?.message, { turnId: turn.turnId, status: 'ambiguous' });
+      if (!turn.aborted) {
+        this.fail(null, 'provider_error', publicMessage(error, 'the provider failed during the turn'),
+          { turnId: turn.turnId, status: 'ambiguous' });
+      }
     }).finally(async () => {
       if (this.activeTurn === turn) this.activeTurn = null;
       if (this.status === 'busy') this.status = 'ready';
@@ -466,8 +481,10 @@ export class Runner {
           this.fail(null, retryable ? 'remote_busy' : error.code, error.message, { turnId: command.turnId, retryable });
           return;
         }
+        this.log(`turn ${command.turnId}: start_turn attempt ${attempt} failed: ${error?.stack ?? error}`);
         if (attempt >= START_TURN_ATTEMPTS) {
-          this.fail(null, 'start_turn_unavailable', error?.message, { turnId: command.turnId, status: 'ambiguous' });
+          this.fail(null, 'start_turn_unavailable', publicMessage(error, 'AgentCore did not accept the turn'),
+            { turnId: command.turnId, status: 'ambiguous' });
           return;
         }
         await this.sleep(2000 * attempt);
@@ -490,9 +507,11 @@ export class Runner {
           this.fail(null, error.code, error.message, { turnId, status: 'ambiguous' });
           return;
         }
+        if (failingSince === null) this.log(`turn ${turnId}: poll failing: ${error?.stack ?? error}`);
         failingSince ??= Date.now();
         if (Date.now() - failingSince > this.config.pollGiveUpMs) {
-          this.fail(null, 'poll_unavailable', error?.message, { turnId, status: 'ambiguous' });
+          this.fail(null, 'poll_unavailable', publicMessage(error, 'AgentCore stopped answering polls'),
+            { turnId, status: 'ambiguous' });
           return;
         }
         await this.sleep(Math.min(10_000, this.config.pollIntervalMs * 4));
@@ -736,7 +755,8 @@ export class Runner {
     try {
       await this.client.invoke(this.target, { op: 'inject_input', turnId: turn.turnId, text });
     } catch (error) {
-      this.screen.writeLine(`✗ 插话没有送达：${oneLine(error?.message ?? error, 200)}`);
+      this.log(`inject_input failed: ${error?.stack ?? error}`);
+      this.screen.writeLine(`✗ 插话没有送达：${oneLine(publicMessage(error, 'inject_input failed'), 200)}`);
     }
   }
 
@@ -747,7 +767,8 @@ export class Runner {
       const body = await this.client.invoke(this.target, { op: 'interrupt_turn', turnId: turn.turnId });
       this.screen.writeLine(body?.interrupted ? '↳ 正在停止当前这一步…' : '↳ 这一轮已经在结束，无法停止');
     } catch (error) {
-      this.screen.writeLine(`✗ 停止失败：${oneLine(error?.message ?? error, 200)}`);
+      this.log(`interrupt_turn failed: ${error?.stack ?? error}`);
+      this.screen.writeLine(`✗ 停止失败：${oneLine(publicMessage(error, 'interrupt_turn failed'), 200)}`);
     }
   }
 
