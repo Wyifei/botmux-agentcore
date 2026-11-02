@@ -8,3 +8,4 @@ cdk.out/
 node_modules/
 .holmes/
 .protoshield/
+cdk.json.bak

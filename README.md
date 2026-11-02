@@ -131,7 +131,7 @@ Claude 的工作目录是 `/mnt/workspace/project`。配置了 `AGENTCORE_GIT_RE
 | AWS CLI | v2 | 部署凭证、创建 Identity 凭证、上传文件 |
 | [Session Manager 插件](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html) | 最新版 | 登录 botmux 主机、端口转发 |
 | git | 任意 | 获取本仓库 |
-| Python | ≥ 3.11 | 可选：发布技能、跑容器测试。在仓库根目录建一个虚拟环境：`python3 -m venv .venv && .venv/bin/pip install boto3` |
+| Python | ≥ 3.9（部署向导）；≥ 3.11（发布技能、跑容器测试） | 部署向导 `deploy.py` 只用标准库，系统自带的 Python 即可。发布技能和跑容器测试要在仓库根目录建一个虚拟环境：`python3 -m venv .venv && .venv/bin/pip install boto3` |
 
 **不需要 Docker**：容器镜像在部署时由 CodeBuild 构建。
 
@@ -149,6 +149,18 @@ Claude 的工作目录是 `/mnt/workspace/project`。配置了 `AGENTCORE_GIT_RE
 ## 部署
 
 整个系统是一个 CDK 栈 `BotmuxAgentCore`。
+
+**推荐：用部署向导完成第 1–3 步**，然后直接从第 4 步继续。
+
+```bash
+python3 deploy.py             # 逐项询问，直接回车即采用 [默认值]
+python3 deploy.py --dry-run   # 只预览 cdk.json 会改哪些项，不写入、不部署
+python3 deploy.py --yes       # 全部采用默认值
+```
+
+向导依次完成：检查本机环境 → 创建或沿用两份 GitHub PAT（输入时不显示）→ 询问部署参数 → 写入 `cdk.json` → `npm ci`、bootstrap、部署。栈已存在时，如果改了会删除卷的参数，向导要求输入 `DELETE-VOLUMES` 才继续。
+
+下面第 1–3 步是手工方式，向导做的就是这些。
 
 ### 1. 在 AgentCore Identity 里创建两份 GitHub PAT
 
@@ -257,34 +269,27 @@ botmux setup
 **第 2 步：把这个 bot 接到 AgentCore。**
 
 ```bash
-configure-bot.sh --agent claude                         # 这个 bot 接 Claude Code
-configure-bot.sh --agent codex                          # 或者：这个 bot 接 Codex
-configure-bot.sh --agent claude --git-repo owner/repo   # 同时设置新话题自动 clone 的仓库
+configure-bot.sh --agent claude|codex [--compute ec2|microvm] [--app-id cli_xxx] \
+                 [--git-repo owner/repo] [--git-branch main] [--no-restart]
 ```
 
-`botmux setup` 只生成飞书应用的基本配置，它不知道 provider 在哪，也不知道要连哪个 AgentCore runtime。这一步由脚本 `configure-bot.sh` 完成：
-- **选 bot**：自动选中 `cliId` 为 `remote-runner` 的 bot，或者 `bots.json` 里唯一的 bot。有多个候选时，脚本会列出来，请用 `--app-id cli_xxx` 指定。
-- **读部署信息**：从这次部署的 CloudFormation 栈读出 runtime ARN、capacity provider ID（microVM 没有）和回收记录表，不需要手工填写。
-- **选 CLI**（必填，没有默认值）：`--agent claude` 或 `--agent codex`，决定连哪个 runtime。`bots.json` 和 botmux 日志里显示的启动命令分别是 `claude-remote` 和 `codex-remote`。
-- **改配置**：先备份 `bots.json`，再写入 `backendType`、`cliPathOverride`、`remoteRunner`、`env`。飞书凭证、`allowedUsers`、你自己加的 env 变量都会保留。
-- **重启**：最后启动或重启 botmux。
+| 参数 | 说明 |
+|---|---|
+| `--agent` | 必填。`claude` 接 Claude Code，`codex` 接 Codex |
+| `--compute` | `ec2`（默认）或 `microvm`，见[用 microVM 跑短任务](#用-microvm-跑短任务可选) |
+| `--app-id` | 要配置的 bot。不填时自动选 `cliId` 为 `remote-runner` 的 bot，或者唯一的 bot |
+| `--git-repo` / `--git-branch` | 新话题自动 clone 的仓库和分支 |
+| `--no-restart` | 只改配置，不重启 botmux |
 
-脚本可以重复运行，比如以后某次部署替换了 runtime，再运行一次就会更新成新的值。
-- `--app-id cli_xxx`：指定要配置的 bot；
-- `--compute microvm`：接这个 CLI 的 microVM runtime，默认 `ec2`（见[用 microVM 跑短任务](#用-microvm-跑短任务可选)）；
-- `--git-repo owner/repo` / `--git-branch`：新话题自动 clone 的仓库和分支；
-- `--no-restart`：只改配置，不重启 botmux。
+runtime ARN 等部署信息由脚本从 CloudFormation 栈读出，不用手工填。脚本可以重复运行。
 
-**两种 CLI 都要用时，建两个飞书 bot**，各接一种。第一个 bot 按上面的步骤配好之后，再加第二个：
+再加一个 bot（比如一个接 Claude Code、一个接 Codex）时，先建飞书应用，再**带上 `--app-id`** 配置它：
 
 ```bash
-# 新建第二个飞书应用（owner 用完整邮箱、手机号或 on_xxx）
 botmux setup add --create-app --allowed-users <owner> --app-name botmux-codex
-botmux setup list                                        # 查新 bot 的 larkAppId
+botmux setup list                                   # 查新 bot 的 larkAppId
 configure-bot.sh --agent codex --app-id <新 bot 的 larkAppId>
 ```
-
-配第二个 bot 时**一定要加 `--app-id`**。否则脚本会自动选中第一个已经配好的 remote-runner bot，把它改成接 Codex。
 
 **第 3 步：设为开机自启。**
 
