@@ -233,6 +233,7 @@ AgentCore 把每次 `InvokeAgentRuntime` 交给 `app.py` 的入口，`Service.ha
 - `start_turn` 校验完参数、建好事件日志后立即返回；这一轮在后台的 asyncio 任务里运行。
 - 任务运行期间，`app.add_async_task` 让 AgentCore 的 `/ping` 报告 `HealthyBusy`，实例不会在这一轮进行中因空闲被回收。
 - 驱动产生的每个事件都追加到事件日志，带递增的 seq。日志在持久卷上，provider 断开多久都能从断点读。
+- 服务在内存里记着每个事件在文件里的位置，`poll` 直接从请求的 seq 往后读，不重读整个文件，所以一轮跑一天也不会越拉越慢（3 万条、40 MB 的日志，每次 `poll` 约 0.5 ms）。这个索引每个容器进程只建一次；建的时候顺便截掉崩溃时写了一半的最后一行，免得下一条事件接在它后面一起丢掉。
 - 每轮必须以一个 `final` 或 `failure` 收尾：驱动没有发就补一个 `no_final` 失败；被取消补 `cancelled`；驱动抛异常补 `driver_error`。
 - 结束时，根 span 和用量 span 由 `on_task_end` 钩子根据这条收尾事件补齐（3.9）。
 
