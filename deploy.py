@@ -177,6 +177,68 @@ def new_token(name: str, permissions: dict) -> str:
         say("    ✗ GitHub 拒绝了这个 token，请检查后重新粘贴")
 
 
+# Per CLI: the API shape its own backend must speak, the path the CLI appends
+# to the URL, and the default credential header (see stack.mjs BACKEND_KINDS).
+BACKENDS = {
+    "claude": {"label": "Claude Code", "kind": "anthropic", "hint": "不带 /v1，例如 https://llm.example.com",
+               "header": "x-api-key", "prefix": ""},
+    "codex": {"label": "Codex", "kind": "openai-responses", "hint": "带上 /v1 这类前缀，例如 https://llm.example.com/v1",
+              "header": "Authorization", "prefix": "Bearer "},
+}
+
+
+def ask_model(agent: str, old: dict, region: str, name_prefix: str) -> dict:
+    """Bedrock or the customer's own backend for one CLI; returns the cdk.json entries."""
+    spec = BACKENDS[agent]
+    model_key, backend_key = ("model", "claudeModelBackend") if agent == "claude" else ("codexModel", "codexModelBackend")
+    old_backend = old.get(backend_key) or None
+    say(f"  {spec['label']} 的模型来源：")
+    use_own = ask("    bedrock 或 own（自有模型服务，URL + key）", "own" if old_backend else "bedrock",
+                  check=lambda v: None if v in ("bedrock", "own") else "请输入 bedrock 或 own") == "own"
+    if not use_own:
+        default_model = old.get(model_key) if not old_backend else None
+        entries = {backend_key: None}
+        if agent == "claude":
+            entries[model_key] = ask("    Bedrock 模型 ID", default_model or "global.anthropic.claude-sonnet-5-5")
+        else:
+            entries[model_key] = ask("    Bedrock 模型 ID", default_model or "openai.gpt-6.1-sol")
+            entries["codexModelRegion"] = ask("    调用模型的区域（提示词和代码会发到这里）", old.get("codexModelRegion", "us-east-1"))
+        return entries
+
+    old_backend = old_backend or {}
+    url = ask(f"    后端 URL（{spec['hint']}）", old_backend.get("url", ""),
+              check=lambda v: None if re.match(r"^https?://\S+$", v or "") else "请输入 http(s):// 开头的地址")
+    model = ask("    模型名（后端认识的名字）", old.get(model_key, "") if old_backend else "",
+                check=lambda v: None if v else "模型名不能为空")
+    header = ask("    key 放在哪个请求头", old_backend.get("authHeader", spec["header"]))
+    prefix = ask("    请求头值的前缀（- 表示无）", old_backend.get("authPrefix", spec["prefix"]) or "-")
+    prefix = "" if prefix == "-" else prefix
+
+    # The key lives only in AgentCore Identity (which keeps it in a managed
+    # Secrets Manager secret); cdk.json gets the ARNs, never the key.
+    credential = f"{name_prefix}-{agent}-model-key"
+    found, data = aws(["bedrock-agentcore-control", "get-api-key-credential-provider", "--name", credential], region)
+    if found and ask_bool(f"    Identity 里已有 {credential}，沿用现有 key？", True):
+        pass
+    else:
+        key = ask_secret("    后端的访问 key")
+        if not key:
+            die("key 不能为空")
+        data = put_api_key(credential, key, region, "update" if found else "create")
+        say(f"    已{'更新' if found else '创建'} Identity 凭证 {credential}")
+    backend = {
+        "url": url.rstrip("/"),
+        "kind": spec["kind"],
+        "credentialProviderArn": data["credentialProviderArn"],
+        "credentialSecretArn": data["apiKeySecretArn"]["secretArn"],
+    }
+    if header != spec["header"]:
+        backend["authHeader"] = header
+    if prefix != spec["prefix"]:
+        backend["authPrefix"] = prefix
+    return {model_key: model, backend_key: backend}
+
+
 def put_api_key(name: str, api_key: str, region: str, verb: str) -> dict:
     """Create or update an API key credential provider; the key goes through a 0600 temp file."""
     with tempfile.TemporaryDirectory(prefix="botmux-deploy-") as tmp:
@@ -248,11 +310,10 @@ def main() -> None:
     config: dict = {}
     config["namePrefix"] = ask("资源名前缀（1–6 个小写字母或数字；部署后不要再改）", old.get("namePrefix", "botmux"),
                                check=lambda v: None if re.fullmatch(r"[a-z][a-z0-9]{0,5}", v) else "1–6 个小写字母或数字，字母开头")
-    config["model"] = ask("Claude Code 的模型", old.get("model", "global.anthropic.claude-sonnet-5-5"))
+    config.update(ask_model("claude", old, region, config["namePrefix"]))
     config["codexEnabled"] = ask_bool("同时部署 Codex", old.get("codexEnabled", True))
     if config["codexEnabled"]:
-        config["codexModel"] = ask("Codex 的模型", old.get("codexModel", "openai.gpt-6.1-sol"))
-        config["codexModelRegion"] = ask("Codex 调用模型的区域（提示词和代码会发到这里）", old.get("codexModelRegion", "us-east-1"))
+        config.update(ask_model("codex", old, region, config["namePrefix"]))
     choices = ["claude", "codex"] if config["codexEnabled"] else ["claude"]
     config["microvmAgents"] = ask_list(f"另外加 microVM runtime 的 CLI（可选 {'/'.join(choices)}）", old.get("microvmAgents", []),
                                        check=lambda v: None if all(a in choices for a in v) else f"只能填 {'、'.join(choices)}")

@@ -161,7 +161,7 @@ python3 deploy.py
 向导会：
 1. 检查本机工具和 AWS 凭证；
 2. 准备两份 GitHub PAT：打开一个已预填权限的 GitHub 页面，你选好仓库、生成 token 后粘贴回来，向导验证后存进 AgentCore Identity；
-3. 逐项询问部署参数，直接回车即采用默认值，然后写入 `infra/cdk/cdk.json`；
+3. 逐项询问部署参数，直接回车即采用默认值，然后写入 `infra/cdk/cdk.json`。其中每种 CLI 都可以选模型来源：`bedrock`（选模型 ID）或 `own`（自有模型服务：填 URL、模型名和 key，key 存进 AgentCore Identity）；
 4. 安装依赖、首次部署时执行 bootstrap，然后部署。首次部署要创建 VPC、构建镜像、启动 botmux 主机，需要 20–40 分钟。
 
 结束时会打印登录 botmux 主机的命令。`--dry-run` 只预览 `cdk.json` 的变化，不写入也不部署。参数含义、手工部署方法见[部署参考](#部署参考)。
@@ -283,7 +283,7 @@ Registry ID 默认从 `infra/cdk/outputs.json` 读取。同名技能已经存在
 
 ### 使用自己的模型后端（可选）
 
-默认用 Bedrock。要改用自己的模型服务（一个 URL 加一个 key）：
+默认用 Bedrock。要改用自己的模型服务（一个 URL 加一个 key），最简单的是运行部署向导，在模型来源处选 `own`。手工配置的步骤如下：
 
 1. **把 key 存进 AgentCore Identity**：
 
