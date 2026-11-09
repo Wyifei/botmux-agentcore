@@ -13,20 +13,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certifi
 WORKDIR /out
 # Collector for the CLI's native metrics (Coding Agent Insights).
 ARG OTELCOL_VERSION=0.116.1
-RUN curl -fsSL -o /tmp/otelcol.tar.gz \
+RUN curl -fsSL --retry 5 --retry-all-errors -o /tmp/otelcol.tar.gz \
       "https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v${OTELCOL_VERSION}/otelcol-contrib_${OTELCOL_VERSION}_linux_arm64.tar.gz" \
     && tar -xzf /tmp/otelcol.tar.gz -C /out otelcol-contrib
 # Maven 3.9 runs on Java 8.
 ARG MAVEN_VERSION=3.9.11
 ARG MAVEN_SHA512=bcfe4fe305c962ace56ac7b5fc7a08b87d5abd8b7e89027ab251069faebee516b0ded8961445d6d91ec1985dfe30f8153268843c89aa392733d1a3ec956c9978
-RUN curl -fsSL -o /tmp/maven.tar.gz \
+RUN curl -fsSL --retry 5 --retry-all-errors -o /tmp/maven.tar.gz \
       "https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz" \
     && echo "${MAVEN_SHA512}  /tmp/maven.tar.gz" | sha512sum -c - \
     && mkdir /out/maven && tar -xzf /tmp/maven.tar.gz -C /out/maven --strip-components=1
 # Node.js for JavaScript/TypeScript repositories; extracted over /usr/local.
 ARG NODE_VERSION=24.22.2
 ARG NODE_SHA256=eb187837a2230d4047161ac0be008584e16b46f726e9c9490ee35dc6b17d9ba8
-RUN curl -fsSL -o /tmp/node.tar.xz "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-arm64.tar.xz" \
+RUN curl -fsSL --retry 5 --retry-all-errors -o /tmp/node.tar.xz "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-arm64.tar.xz" \
     && echo "${NODE_SHA256}  /tmp/node.tar.xz" | sha256sum -c - \
     && mkdir /out/node && tar -xJf /tmp/node.tar.xz -C /out/node --strip-components=1 \
     && rm /out/node/CHANGELOG.md /out/node/LICENSE /out/node/README.md
@@ -46,14 +46,14 @@ ARG WITH_GRADLE=false
 ARG GRADLE_VERSION=8.14.3
 ARG GRADLE_SHA256=bd71102213493060956ec229d946beee57158dbd89d0e62b91bca0fa2c5f3531
 RUN mkdir -p /out/gradle && if [ "$WITH_GRADLE" = "true" ]; then \
-      curl -fsSL -o /tmp/gradle.zip "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip" \
+      curl -fsSL --retry 5 --retry-all-errors -o /tmp/gradle.zip "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip" \
       && echo "${GRADLE_SHA256}  /tmp/gradle.zip" | sha256sum -c - \
       && unzip -q /tmp/gradle.zip -d /tmp && cp -a /tmp/gradle-${GRADLE_VERSION}/. /out/gradle/; \
     fi
 # Codex CLI (static musl build).
 ARG CODEX_VERSION=0.166.0
 ARG CODEX_SHA256=94eb707605ec2646b2e05b7edf7c4e7b3ccf02b16237c34ae9beb8cfb7f810a9
-RUN curl -fsSL -o /tmp/codex.tar.gz \
+RUN curl -fsSL --retry 5 --retry-all-errors -o /tmp/codex.tar.gz \
       "https://github.com/openai/codex/releases/download/rust-v${CODEX_VERSION}/codex-aarch64-unknown-linux-musl.tar.gz" \
     && echo "${CODEX_SHA256}  /tmp/codex.tar.gz" | sha256sum -c - \
     && mkdir /tmp/codex && tar -xzf /tmp/codex.tar.gz -C /tmp/codex \
@@ -61,7 +61,7 @@ RUN curl -fsSL -o /tmp/codex.tar.gz \
 # Companion process Codex spawns for its "code mode" tools (models such as
 # gpt-6.1-terra use them); without it every shell tool call fails to start.
 ARG CODEX_CODE_MODE_HOST_SHA256=ac98d1f878e353a16cba711fd47bfef2f6c814109bdd819ee2b6b6d6a19701e7
-RUN curl -fsSL -o /tmp/cmh.tar.gz \
+RUN curl -fsSL --retry 5 --retry-all-errors -o /tmp/cmh.tar.gz \
       "https://github.com/openai/codex/releases/download/rust-v${CODEX_VERSION}/codex-code-mode-host-aarch64-unknown-linux-musl.tar.gz" \
     && echo "${CODEX_CODE_MODE_HOST_SHA256}  /tmp/cmh.tar.gz" | sha256sum -c - \
     && mkdir /tmp/cmh && tar -xzf /tmp/cmh.tar.gz -C /tmp/cmh \
