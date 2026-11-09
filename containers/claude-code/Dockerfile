@@ -9,7 +9,7 @@ ARG JDK_IMAGE=public.ecr.aws/docker/library/eclipse-temurin:8-jdk-jammy
 
 # ── downloads (pinned, checksummed) ───────────────────────────────────────
 FROM ${PYTHON_IMAGE} AS fetch
-RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates unzip
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates unzip xz-utils
 WORKDIR /out
 # Collector for the CLI's native metrics (Coding Agent Insights).
 ARG OTELCOL_VERSION=0.116.1
@@ -23,6 +23,13 @@ RUN curl -fsSL -o /tmp/maven.tar.gz \
       "https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz" \
     && echo "${MAVEN_SHA512}  /tmp/maven.tar.gz" | sha512sum -c - \
     && mkdir /out/maven && tar -xzf /tmp/maven.tar.gz -C /out/maven --strip-components=1
+# Node.js for JavaScript/TypeScript repositories; extracted over /usr/local.
+ARG NODE_VERSION=24.22.2
+ARG NODE_SHA256=eb187837a2230d4047161ac0be008584e16b46f726e9c9490ee35dc6b17d9ba8
+RUN curl -fsSL -o /tmp/node.tar.xz "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-arm64.tar.xz" \
+    && echo "${NODE_SHA256}  /tmp/node.tar.xz" | sha256sum -c - \
+    && mkdir /out/node && tar -xJf /tmp/node.tar.xz -C /out/node --strip-components=1 \
+    && rm /out/node/CHANGELOG.md /out/node/LICENSE /out/node/README.md
 # Gradle 8.x (Gradle 9 needs Java 17 to run), optional: it is the largest
 # layer (~130 MB compressed), and projects with ./gradlew download their own
 # version into GRADLE_USER_HOME anyway. WITH_GRADLE=true (cdk.json
@@ -53,16 +60,20 @@ RUN python -m venv /opt/mcp-proxy && /opt/mcp-proxy/bin/pip install --no-cache-d
 
 # ── runtime ──────────────────────────────────────────────────────────────
 FROM ${PYTHON_IMAGE}
-# Tools a coding agent uses on a typical (Java) repository. No compiler
-# toolchain (gcc): add build-essential here if a project needs native builds.
+# Tools a coding agent uses on a typical (Java or Node) repository, plus
+# checkers for shell scripts, sudoers (visudo) and logrotate configs, and gpg
+# for verifying release signatures. No compiler toolchain (gcc): add
+# build-essential here if a project needs native builds.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-         git ca-certificates curl wget ripgrep jq unzip zip make procps less \
+         git ca-certificates curl wget ripgrep jq unzip zip xz-utils make procps less \
+         openssl gnupg shellcheck sudo logrotate \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=jdk /opt/java/openjdk /opt/java/openjdk
 COPY --from=fetch /out/maven /opt/maven
 COPY --from=fetch /out/gradle /opt/gradle
+COPY --from=fetch /out/node /usr/local/
 COPY --from=fetch /out/otelcol-contrib /usr/local/bin/otelcol-contrib
 COPY --from=python /opt/app-venv /opt/app-venv
 COPY --from=python /opt/mcp-proxy /opt/mcp-proxy
@@ -102,7 +113,8 @@ RUN chmod +x /app/entrypoint.sh /usr/local/bin/botmux /usr/local/bin/git-credent
     && git config --system credential.https://github.com.helper botmux \
     && printf '%s\n' '# Login shells (bash -l, which Codex uses) reset PATH in /etc/profile.' \
          'export PATH=/opt/java/openjdk/bin:/opt/maven/bin:/opt/gradle/bin:$PATH' > /etc/profile.d/botmux-toolchain.sh \
-    && java -version && mvn -v && bash -lc 'java -version && mvn -v' >/dev/null
+    && java -version && mvn -v && bash -lc 'java -version && mvn -v' >/dev/null \
+    && node --version && npm --version && bash -lc 'node --version' >/dev/null
 
 EXPOSE 8080
 ENTRYPOINT ["/app/entrypoint.sh"]
