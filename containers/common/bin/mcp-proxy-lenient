@@ -1,8 +1,8 @@
 #!/opt/mcp-proxy/bin/python -I
 """mcp-proxy-for-aws without `outputSchema` (same arguments).
 
-The GitHub MCP server declares output schemas, but results arriving through
-the AgentCore Gateway carry text content only. The MCP client inside the proxy
+MCP servers behind the Gateway may declare output schemas (GitHub's did), but
+results arriving through the AgentCore Gateway carry text content only. The MCP client inside the proxy
 (and Claude Code's own client) then fails every call with "has an output
 schema but did not return structured content". Dropping the schemas when the
 proxy lists the Gateway's tools disables that check in the proxy and keeps

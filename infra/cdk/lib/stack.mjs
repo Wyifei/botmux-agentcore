@@ -250,11 +250,10 @@ export class BotmuxAgentCoreStack extends Stack {
       ],
     }));
 
-    // ── tools: Registry + Gateway (GitHub MCP, Registry MCP) ─────────────
+    // ── tools: Registry + Gateway (Registry MCP) ─────────────────────────
     // One IAM-authorized Gateway is the only MCP server the agent talks to.
-    //   github   → GitHub's hosted MCP; the PAT lives in AgentCore Identity and
-    //              is injected by the Gateway, so it never enters the container.
     //   registry → this account's AWS Agent Registry (approved skills / MCPs).
+    // GitHub needs no MCP: git and gh use the GitHub token (see GitToken below).
     const registry = new agentregistry.CfnRegistry(this, 'Registry', {
       name: names.registry,
       description: 'Skills and MCP servers approved for botmux coding agents',
@@ -262,21 +261,8 @@ export class BotmuxAgentCoreStack extends Stack {
     });
     const gatewayRole = new iam.Role(this, 'GatewayRole', {
       assumedBy: agentcorePrincipal({ StringEquals: { 'aws:SourceAccount': this.account } }),
-      description: 'botmux gateway: outbound credentials for GitHub and Registry targets',
+      description: 'botmux gateway: outbound credentials for the Registry target',
     });
-    gatewayRole.addToPolicy(new iam.PolicyStatement({
-      sid: 'OutboundApiKey',
-      actions: ['bedrock-agentcore:GetWorkloadAccessToken', 'bedrock-agentcore:GetResourceApiKey'],
-      resources: [
-        `arn:aws:bedrock-agentcore:${this.region}:${this.account}:workload-identity-directory/default`,
-        `arn:aws:bedrock-agentcore:${this.region}:${this.account}:workload-identity-directory/default/workload-identity/*`,
-        `arn:aws:bedrock-agentcore:${this.region}:${this.account}:token-vault/default`,
-        config.githubPatProviderArn,
-      ],
-    }));
-    gatewayRole.addToPolicy(new iam.PolicyStatement({
-      sid: 'OutboundApiKeySecret', actions: ['secretsmanager:GetSecretValue'], resources: [config.githubPatSecretArn],
-    }));
     gatewayRole.addToPolicy(new iam.PolicyStatement({
       sid: 'RegistryMcp',
       actions: [
@@ -293,25 +279,6 @@ export class BotmuxAgentCoreStack extends Stack {
       roleArn: gatewayRole.roleArn,
     });
     gateway.node.addDependency(gatewayRole);
-    // The Gateway lists the target's tools when it is created, so the GitHub
-    // target can only be deployed once a real PAT is in AgentCore Identity.
-    const githubTarget = config.githubTargetEnabled && new agentcore.CfnGatewayTarget(this, 'GithubTarget', {
-      gatewayIdentifier: gateway.attrGatewayIdentifier,
-      name: 'github',
-      description: "GitHub's hosted MCP server (repos, issues, pull requests)",
-      targetConfiguration: { mcp: { mcpServer: { endpoint: 'https://api.githubcopilot.com/mcp/' } } },
-      credentialProviderConfigurations: [{
-        credentialProviderType: 'API_KEY',
-        credentialProvider: {
-          apiKeyCredentialProvider: {
-            providerArn: config.githubPatProviderArn,
-            credentialLocation: 'HEADER',
-            credentialParameterName: 'Authorization',
-            credentialPrefix: 'Bearer', // the Gateway adds the separating space
-          },
-        },
-      }],
-    });
     const registryTarget = new agentcore.CfnGatewayTarget(this, 'RegistryTarget', {
       gatewayIdentifier: gateway.attrGatewayIdentifier,
       name: 'registry',
@@ -337,21 +304,22 @@ export class BotmuxAgentCoreStack extends Stack {
       sid: 'InvokeGateway', actions: ['bedrock-agentcore:InvokeGateway'], resources: [gateway.attrGatewayArn],
     }));
     executionRole.addToPolicy(new iam.PolicyStatement({
-      // A separate read-only GitHub PAT for git (initial clone and the git
-      // credential helper), fetched with the workload access token the runtime
-      // mints per invocation (provider passes runtimeUserId). The CLI can read
-      // whatever git gets, so the Gateway's read-write PAT is never granted here.
-      sid: 'GitCloneToken',
+      // The GitHub PAT for git and gh (initial clone, the git credential
+      // helper, the gh wrapper), fetched with the workload access token the
+      // runtime mints per invocation (provider passes runtimeUserId). The CLI
+      // can read whatever git gets: scope the PAT to the repositories and
+      // permissions the agents need, and protect the default branches.
+      sid: 'GitToken',
       actions: ['bedrock-agentcore:GetResourceApiKey'],
       resources: [
         `arn:aws:bedrock-agentcore:${this.region}:${this.account}:token-vault/default`,
         `arn:aws:bedrock-agentcore:${this.region}:${this.account}:workload-identity-directory/default`,
         `arn:aws:bedrock-agentcore:${this.region}:${this.account}:workload-identity-directory/default/workload-identity/*`,
-        config.githubReadOnlyProviderArn,
+        config.githubTokenProviderArn,
       ],
     }));
     executionRole.addToPolicy(new iam.PolicyStatement({
-      sid: 'GitCloneTokenSecret', actions: ['secretsmanager:GetSecretValue'], resources: [config.githubReadOnlySecretArn],
+      sid: 'GitTokenSecret', actions: ['secretsmanager:GetSecretValue'], resources: [config.githubTokenSecretArn],
     }));
     // Optional: a customer's own model backend per agent (url + API key in
     // AgentCore Identity). Only the container service fetches the key; the
@@ -379,13 +347,13 @@ export class BotmuxAgentCoreStack extends Stack {
       config, names, imageBuildProject, imageBuildArgs, executionRole, operatorRole, instanceProfile,
       privateSubnets, securityGroup, logKey, retention,
       // The role's policies must exist before AgentCore validates image access.
-      dependsOn: [executionRole, registryTarget, ...(githubTarget ? [githubTarget] : [])],
+      dependsOn: [executionRole, registryTarget],
       // Same Gateway, Registry and Identity for every agent.
       env: {
         UNIFIED_TRACES_DESTINATION_ENABLED: 'true',
         BOTMUX_GATEWAY_URL: gateway.attrGatewayUrl,
         BOTMUX_REGISTRY_ID: registry.attrRegistryId,
-        BOTMUX_GIT_CLONE_PROVIDER: config.githubReadOnlyProviderArn.split('/').pop(),
+        BOTMUX_GIT_TOKEN_PROVIDER: config.githubTokenProviderArn.split('/').pop(),
       },
     };
     // The construct ids are those of the first deployments: they are the

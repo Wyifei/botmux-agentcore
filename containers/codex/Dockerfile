@@ -30,6 +30,14 @@ RUN curl -fsSL -o /tmp/node.tar.xz "https://nodejs.org/dist/v${NODE_VERSION}/nod
     && echo "${NODE_SHA256}  /tmp/node.tar.xz" | sha256sum -c - \
     && mkdir /out/node && tar -xJf /tmp/node.tar.xz -C /out/node --strip-components=1 \
     && rm /out/node/CHANGELOG.md /out/node/LICENSE /out/node/README.md
+# GitHub CLI for pull requests and issues. /usr/local/bin/gh (common/bin/gh)
+# runs it with the token from the git credential helper.
+ARG GH_VERSION=2.103.3
+ARG GH_SHA256=ee32df2323c8847f5fac6cb6b4b69ca75828e9329a8f22f677021f7b3306ce63
+RUN curl -fsSL --retry 5 --retry-all-errors -o /tmp/gh.tar.gz "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_arm64.tar.gz" \
+    && echo "${GH_SHA256}  /tmp/gh.tar.gz" | sha256sum -c - \
+    && mkdir /tmp/gh && tar -xzf /tmp/gh.tar.gz -C /tmp/gh --strip-components=1 \
+    && install -D -m 755 /tmp/gh/bin/gh /out/gh/gh
 # Gradle 8.x (Gradle 9 needs Java 17 to run), optional: it is the largest
 # layer (~130 MB compressed), and projects with ./gradlew download their own
 # version into GRADLE_USER_HOME anyway. WITH_GRADLE=true (cdk.json
@@ -90,6 +98,7 @@ COPY --from=jdk /opt/java/openjdk /opt/java/openjdk
 COPY --from=fetch /out/maven /opt/maven
 COPY --from=fetch /out/gradle /opt/gradle
 COPY --from=fetch /out/node /usr/local/
+COPY --from=fetch /out/gh /usr/local/libexec/gh
 COPY --from=fetch /out/otelcol-contrib /usr/local/bin/otelcol-contrib
 COPY --from=fetch /out/codex /out/codex-code-mode-host /usr/local/bin/
 COPY --from=python /opt/app-venv /opt/app-venv
@@ -121,15 +130,19 @@ ENV PATH=/opt/app-venv/bin:/opt/java/openjdk/bin:/opt/maven/bin:/opt/gradle/bin:
 WORKDIR /app
 COPY common/botmux_container /app/botmux_container
 COPY common/otel-collector-config.yaml common/entrypoint.sh /app/
-COPY common/bin/botmux common/bin/mcp-proxy-lenient common/bin/git-credential-botmux /usr/local/bin/
+COPY common/bin/botmux common/bin/mcp-proxy-lenient common/bin/git-credential-botmux common/bin/gh /usr/local/bin/
 COPY codex/app.py codex/codex_driver.py /app/
-# Plain `git clone/fetch/pull` against github.com get a read-only token.
-RUN chmod +x /app/entrypoint.sh /usr/local/bin/botmux /usr/local/bin/git-credential-botmux \
+# git (clone, fetch, push) and gh against github.com get the GitHub token;
+# commits get a neutral author unless the repository sets its own.
+RUN chmod +x /app/entrypoint.sh /usr/local/bin/botmux /usr/local/bin/git-credential-botmux /usr/local/bin/gh \
     && git config --system credential.https://github.com.helper botmux \
+    && git config --system user.name "botmux agent" \
+    && git config --system user.email "botmux-agent@noreply.invalid" \
     && printf '%s\n' '# Login shells (bash -l, which Codex uses) reset PATH in /etc/profile.' \
          'export PATH=/opt/java/openjdk/bin:/opt/maven/bin:/opt/gradle/bin:$PATH' > /etc/profile.d/botmux-toolchain.sh \
     && java -version && mvn -v && bash -lc 'java -version && mvn -v' >/dev/null \
-    && node --version && npm --version && bash -lc 'node --version' >/dev/null && codex --version && test -x /usr/local/bin/codex-code-mode-host
+    && node --version && npm --version && bash -lc 'node --version' >/dev/null \
+    && /usr/local/libexec/gh/gh --version && codex --version && test -x /usr/local/bin/codex-code-mode-host
 
 EXPOSE 8080
 ENTRYPOINT ["/app/entrypoint.sh"]

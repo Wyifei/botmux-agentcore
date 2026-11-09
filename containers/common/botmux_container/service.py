@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional, Protocol
 
 from .eventlog import TURN_ID_RE, EventLog
-from .repo import TokenFetcher, ensure_cloned, git_read_provider
+from .repo import TokenFetcher, ensure_cloned, git_token_provider
 from .tools import ToolBridge
 
 log = logging.getLogger("botmux_container")
@@ -147,13 +147,13 @@ class Service:
         return await self._fetch_token(provider_name)
 
     async def _git_credential(self, body: dict[str, Any]) -> dict[str, Any]:
-        """Read-only GitHub token for the git credential helper (bin/git-credential-botmux)."""
+        """GitHub token for the git credential helper (bin/git-credential-botmux)."""
         if body.get("protocol") != "https" or body.get("host") != "github.com":
             return {"outcome": "rejected", "code": "unsupported_host", "message": "only https://github.com is served"}
         if self._fetch_token is None:
             return {"outcome": "rejected", "code": "no_token", "message": "no workload access token yet"}
         try:
-            token = await self._fetch_token(git_read_provider())
+            token = await self._fetch_token(git_token_provider())
         except Exception as e:  # noqa: BLE001 - git just sees no credential
             log.warning("git credential fetch failed: %s: %s", type(e).__name__, e)
             return {"outcome": "failed", "code": "token_fetch_failed", "message": f"token fetch failed ({type(e).__name__})"}

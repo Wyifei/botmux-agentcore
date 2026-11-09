@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Interactive first-time setup and deploy (README "部署" steps 1-3).
 
-  1. GitHub PATs in AgentCore Identity (created, updated or reused)
+  1. The GitHub PAT in AgentCore Identity (created, updated or reused)
   2. infra/cdk/cdk.json context (every prompt has a default)
   3. npm ci, cdk bootstrap (if needed) and cdk deploy
 
     python3 deploy.py            ask for everything, defaults in [brackets]
-    python3 deploy.py --yes      take every default; still asks for missing PATs
+    python3 deploy.py --yes      take every default; still asks for a missing PAT
     python3 deploy.py --dry-run  show the cdk.json changes, write and deploy nothing
 
 Standard library only. Needs Python >= 3.9, Node.js >= 20 (for CDK) and
@@ -32,13 +32,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 CDK_DIR = ROOT / "infra" / "cdk"
 CDK_JSON = CDK_DIR / "cdk.json"
-# name, cdk.json key, and what the token is for (with the permissions it needs).
-PATS = [
-    ("botmux-github-pat", "githubPat",
-     "读写 PAT，给 Gateway 的 GitHub 工具（fine-grained：Contents、Pull requests、Issues 读写）"),
-    ("botmux-github-readonly", "githubReadOnly",
-     "只读 PAT，给容器里的 git clone / fetch / pull（fine-grained：Contents 只读）"),
-]
+# Identity provider for the GitHub PAT that git and gh use in the container.
+# A stack deployed before keeps its provider (whatever it is named).
+GITHUB_TOKEN_PROVIDER = "botmux-github-token"
+GITHUB_TOKEN_USE = ("给容器里的 git（clone、fetch、push）和 gh（开 PR）；fine-grained，只勾选需要的仓库："
+                    "Contents、Pull requests 读写（要处理 issue 再加 Issues 读写）")
+# cdk.json keys of the removed GitHub MCP target and its read-write PAT.
+LEGACY_KEYS = ["githubPatProviderArn", "githubPatSecretArn", "githubReadOnlyProviderArn",
+               "githubReadOnlySecretArn", "githubTargetEnabled"]
 # Changing these on a deployed stack replaces the capacity providers or the
 # runtimes, which deletes every topic's instance and volume.
 DESTRUCTIVE = ["namePrefix", "instanceTypes", "workspaceGiB", "instanceIdleSeconds"]
@@ -241,7 +242,7 @@ def put_api_key(name: str, api_key: str, region: str, verb: str) -> dict:
 # ── main ────────────────────────────────────────────────────────────────
 def main() -> None:
     parser = argparse.ArgumentParser(description="botmux × AgentCore 部署向导")
-    parser.add_argument("--yes", action="store_true", help="全部采用默认值（缺少的 PAT 仍会询问）")
+    parser.add_argument("--yes", action="store_true", help="全部采用默认值（缺少 PAT 时仍会询问）")
     parser.add_argument("--dry-run", action="store_true", help="只显示 cdk.json 的变化，不写入、不部署")
     args.__dict__.update(vars(parser.parse_args()))
     say("botmux × AgentCore 部署向导：方括号里是默认值，直接回车即采用。")
@@ -279,18 +280,19 @@ def main() -> None:
     say(f"  栈 {stack_name} 已存在：这次是更新部署" if stack_exists else f"  栈 {stack_name} 不存在：这次是首次部署")
 
     step("2. GitHub PAT（存进 AgentCore Identity）")
-    pats = {}
-    say("  先在 GitHub 上创建好两份 fine-grained PAT（Settings → Developer settings → Personal access tokens），再填入。")
-    for name, key, what in PATS:
-        say(f"  {name}：{what}")
-        found, data = aws(["bedrock-agentcore-control", "get-api-key-credential-provider", "--name", name], region)
-        if found and not ask_bool("    Identity 里已有，沿用现有 token？选 n 则换一个新 token", True):
-            data = put_api_key(name, read_token(name), region, "update")
-            say("    已更新 Identity 里的 token")
-        elif not found:
-            data = put_api_key(name, read_token(name), region, "create")
-            say("    已在 Identity 里创建")
-        pats[key] = {"providerArn": data["credentialProviderArn"], "secretArn": data["apiKeySecretArn"]["secretArn"]}
+    say("  先在 GitHub 上创建好一份 fine-grained PAT（Settings → Developer settings → Personal access tokens），再填入。")
+    # githubReadOnlyProviderArn: the key before the GitHub MCP target was removed.
+    previous = old.get("githubTokenProviderArn") or old.get("githubReadOnlyProviderArn") or ""
+    name = previous.split("/")[-1] or GITHUB_TOKEN_PROVIDER
+    say(f"  {name}：{GITHUB_TOKEN_USE}")
+    found, data = aws(["bedrock-agentcore-control", "get-api-key-credential-provider", "--name", name], region)
+    if found and not ask_bool("    Identity 里已有，沿用现有 token？选 n 则换一个新 token", True):
+        data = put_api_key(name, read_token(name), region, "update")
+        say("    已更新 Identity 里的 token")
+    elif not found:
+        data = put_api_key(name, read_token(name), region, "create")
+        say("    已在 Identity 里创建")
+    github_token = {"providerArn": data["credentialProviderArn"], "secretArn": data["apiKeySecretArn"]["secretArn"]}
 
     step("3. 部署参数")
     config: dict = {}
@@ -322,14 +324,13 @@ def main() -> None:
             config["botmuxVersion"] = ask("botmux 版本（留空为最新版）", old.get("botmuxVersion", ""))
 
     context = dict(cdk_json["context"])
+    for gone in LEGACY_KEYS:
+        context.pop(f"botmux:{gone}", None)
     context.update({
         "botmux:account": account,
         "botmux:region": region,
-        "botmux:githubPatProviderArn": pats["githubPat"]["providerArn"],
-        "botmux:githubPatSecretArn": pats["githubPat"]["secretArn"],
-        "botmux:githubReadOnlyProviderArn": pats["githubReadOnly"]["providerArn"],
-        "botmux:githubReadOnlySecretArn": pats["githubReadOnly"]["secretArn"],
-        "botmux:githubTargetEnabled": True,
+        "botmux:githubTokenProviderArn": github_token["providerArn"],
+        "botmux:githubTokenSecretArn": github_token["secretArn"],
         **{f"botmux:{k}": v for k, v in config.items()},
     })
     if stack_name != "BotmuxAgentCore" or "stackName" in old:

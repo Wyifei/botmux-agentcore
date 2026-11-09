@@ -15,7 +15,7 @@
 | 一个话题一个远端会话 | runtimeSessionId 由 botmux sessionId 确定性生成，同一个话题永远落到同一个 AgentCore 会话、同一块 EBS 卷 |
 | provider 不持久化任何东西 | 恢复所需的全部信息都放在 botmux 持久化的 backend state 里。唯一的外部状态是回收记录表（DynamoDB），它同时供回收 Lambda 使用 |
 | 无界面运行 CLI | 容器用 Claude Agent SDK 驱动 CLI（stream-json），不在 tmux 里跑交互式 TUI。终端画面由 provider 渲染 |
-| 凭证最小化 | 有写权限的 GitHub token 不进容器；容器里只有只读 token，而且只在 git 需要时按调用临时获取 |
+| 凭证最小化 | GitHub token 只在 git 或 gh 需要时按调用临时获取，不写盘、不进环境变量；token 的权限和仓库范围由 PAT 本身限定（见 README「GitHub 权限」） |
 
 ## 2. Remote Runner provider
 
@@ -247,7 +247,7 @@ AgentCore 把每次 `InvokeAgentRuntime` 交给 `app.py` 的入口，`Service.ha
 |---|---|
 | `resume` | 上一轮的 `agentThreadId`，CLI 从卷上的对话记录接上 |
 | `permission_mode` | `bypassPermissions` |
-| `system_prompt` | `claude_code` 预设，末尾追加一段远程运行说明：最终回复会自动送达飞书；有哪些 `botmux` 子命令可用；`--final` 只在答案需要附图时用；`/mnt/workspace` 以外不持久；git 只读、写 GitHub 要用 `github___` 工具 |
+| `system_prompt` | `claude_code` 预设，末尾追加一段远程运行说明：最终回复会自动送达飞书；有哪些 `botmux` 子命令可用；`--final` 只在答案需要附图时用；`/mnt/workspace` 以外不持久；git 和 gh 有 GitHub 凭证，推新分支、用 `gh pr create` 开 PR，不推默认分支 |
 | `setting_sources` | `user`、`project`（加载卷上的技能和仓库里的 CLAUDE.md） |
 | `mcp_servers` | `agentcore`：经 `mcp-proxy-lenient` 连到 Gateway（3.8） |
 | `env` | `BOTMUX_TURN_ID`（容器内 `botmux` 命令据此找到这一轮）、清空 `PYTHONPATH`（免得 ADOT 插桩 CLI 运行的每个 Python 程序）、CLI 的 OTLP metrics 配置、`OTEL_RESOURCE_ATTRIBUTES` 里的 `user.id`、`CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS=1` |
@@ -276,17 +276,19 @@ loop:
 服务在 `/tmp/botmux-tool.sock`（权限 `600`）上监听，一个连接一个 JSON 请求、一个 JSON 应答（`common/botmux_container/tools.py`）。
 
 - **`botmux` 命令**（`common/bin/botmux`）：`send`（文字、最多 4 张图片合计 2 MiB、@提及、`--final`）、`history`、`quoted`、`bots list`、`skill …`、`schedule …`。请求带上环境变量里的 `BOTMUX_TURN_ID`，服务把它写成这一轮的 `outbound` / `session_tool` 事件，provider 转发给 botmux，结果经 `tool_result` 回来，命令最多等 180 秒。目标群、话题和权限都由 botmux 决定，命令里没有任何路由参数。
-- **git 凭证**（`common/bin/git-credential-botmux`）：镜像全局配置 `credential.https://github.com.helper botmux`。git 需要凭证时，helper 发 `git_credential` 请求（只认 `https://github.com`）。服务在本地处理这个请求，不写进事件日志：用最近一次调用的 workload access token 去 Identity 取只读 PAT，返回 `x-access-token` / token。只在有正在执行的一轮时才应答；拿不到时 helper 静默退出，git 当作没有凭证。
+- **git 凭证**（`common/bin/git-credential-botmux`）：镜像全局配置 `credential.https://github.com.helper botmux`。git 需要凭证时，helper 发 `git_credential` 请求（只认 `https://github.com`）。服务在本地处理这个请求，不写进事件日志：用最近一次调用的 workload access token 去 Identity 取 GitHub PAT，返回 `x-access-token` / token。clone、fetch 和 push 都走它。只在有正在执行的一轮时才应答；拿不到时 helper 静默退出，git 当作没有凭证。
 
 ### 3.7 仓库 clone 和技能同步
 
-- **clone**（`repo.py`）：`hello` 带了仓库时（`owner/name` 或 `https://github.com/…`，可选分支），只要 `project/` 还不是 git checkout 且为空，就用只读 PAT clone：token 只放进这一次命令的 `http.extraHeader`，不写进 `.git/config` 或环境变量；用 `--filter=blob:none`，先 clone 到临时目录再改名，最多 180 秒；错误信息里的 token 会被替换掉。
+- **clone**（`repo.py`）：`hello` 带了仓库时（`owner/name` 或 `https://github.com/…`，可选分支），只要 `project/` 还不是 git checkout 且为空，就用 GitHub PAT clone：token 只放进这一次命令的 `http.extraHeader`，不写进 `.git/config` 或环境变量；用 `--filter=blob:none`，先 clone 到临时目录再改名，最多 180 秒；错误信息里的 token 会被替换掉。
 - **技能同步**（`skills.py`）：Claude Code 只从固定目录加载技能，通过 Registry MCP 读到的技能只是一段文本。所以每轮开始前，服务列出 Registry 里已审批的 `SKILL` 记录，批量读取，把每条记录的 `SKILL.md` 写到 `$CLAUDE_CONFIG_DIR/skills/<name>/`。只替换或删除自己安装过的技能（清单在 `registry-skills.json`），不覆盖同名的手工技能。Registry 出错不阻塞这一轮。
 
-### 3.8 GitHub MCP（经 Gateway）
+### 3.8 GitHub（git 和 gh）与 Gateway
 
-- Gateway 用 IAM 认证，有两个目标：`github`（GitHub 托管的 MCP，`https://api.githubcopilot.com/mcp/`，Gateway 从 Identity 取读写 PAT，以 `Authorization: Bearer …` 注入）和 `registry`（Agent Registry 的 MCP，用 Gateway 角色签名）。
-- 容器里的 `mcp-proxy-lenient` 是 `mcp-proxy-for-aws` 加一个补丁：在 `list_tools` 结果里去掉每个工具的 `outputSchema`。GitHub 的工具声明了 outputSchema，但经 Gateway 只返回文本结果；代理内部的 MCP 客户端（mcp 1.30 的 `ClientSession`）会拒绝"声明了 schema 却没有结构化内容"的结果。
+- **GitHub 不走 MCP。** agent 用 `git push` 推分支，用 `gh pr create` 开 PR。镜像里的 `/usr/local/bin/gh`（`common/bin/gh`）是个包装脚本：没有 `GH_TOKEN` 时，先通过 `git credential fill` 向上面的 git 凭证 helper 要 token，放进这次调用的环境变量，再执行真正的 gh（`/usr/local/libexec/gh/gh`）。所以 gh 和 git 用的是同一份 PAT，也同样只在一轮进行中才拿得到。
+- 这份 PAT 能被 agent 读到（它可以自己运行 `git credential fill`），所以权限边界在 PAT 和仓库设置上：PAT 只勾选需要的仓库和权限，默认分支开启分支保护。早先的设计用两份 PAT（读写 PAT 只放在 Gateway 的 GitHub MCP 目标里，容器里只有只读 PAT），代价是 agent 只能逐个文件通过 MCP 提交，不能用 git 的完整能力，已经放弃。
+- Gateway 用 IAM 认证，只有一个目标：`registry`（Agent Registry 的 MCP，用 Gateway 角色签名）。
+- 容器里的 `mcp-proxy-lenient` 是 `mcp-proxy-for-aws` 加一个补丁：在 `list_tools` 结果里去掉每个工具的 `outputSchema`。MCP 服务器可能声明 outputSchema（GitHub 的就声明了），但经 Gateway 只返回文本结果；代理内部的 MCP 客户端（mcp 1.30 的 `ClientSession`）会拒绝"声明了 schema 却没有结构化内容"的结果。
 - 代理以 `PYTHONPATH=""`、`OTEL_SDK_DISABLED=true` 运行，不受服务插桩的影响。
 
 ### 3.9 可观测性的实现
@@ -397,8 +399,8 @@ CLI ──(占位 key)──▶ 127.0.0.1:8765 代理 ──(真实 key)──�
 | 网络 | 新 VPC（2 个可用区、1 个 NAT、S3 网关端点），安全组只允许出站 |
 | 镜像 | `@aws/agentcore-cdk` 的构建组件：`containers/` 打包为 S3 资产 → 自定义资源触发 CodeBuild（ARM64、SMALL、Docker 层缓存）→ 推到 KMS 加密的 ECR 仓库 `botmux/claude-code`。tag 是源码哈希，触发的 Lambda 最多等 14 分钟 |
 | 计算 | capacity provider（`LINUX_ARM64`、实例规格、`idleInstanceTimeout`、每个会话一块 gp3 加密卷）+ runtime（会话空闲超时、卷挂到 `/mnt/workspace`、环境变量）。capacity provider 的计算配置只能在创建时设置 |
-| 执行角色 | 拉镜像、写运行时日志和 span、PutMetricData、调用 Bedrock、workload identity、InvokeGateway、读 Registry 技能（`ListDiscoverableRegistryRecords`、`GetDiscoverableRegistryRecord`）、取**只读** PAT |
-| Gateway 角色 | 取**读写** PAT、调用 Registry MCP |
+| 执行角色 | 拉镜像、写运行时日志和 span、PutMetricData、调用 Bedrock、workload identity、InvokeGateway、读 Registry 技能（`ListDiscoverableRegistryRecords`、`GetDiscoverableRegistryRecord`）、取 GitHub PAT |
+| Gateway 角色 | 调用 Registry MCP |
 | 日志 | 运行时日志组和 CLI metrics 日志组用同一把 KMS 密钥，统一设置保留期；运行时日志组可能已由 AgentCore 创建，所以用自定义资源"不存在才创建" |
 | 回收 | DynamoDB 回收记录表（按 runtimeSessionId，开启 PITR，删除栈时保留）+ 每小时运行的 Lambda + 三个告警 |
 | Codex（可选，`botmux:codexEnabled`） | 自己的镜像（ECR `botmux/codex`）、capacity provider（`botmux_codex_cp`）和 runtime（`botmux_codex`）；共用 VPC、执行角色、Gateway、Registry、Identity、回收记录表和回收 Lambda。镜像源码各自排除另一个 CLI 的目录，所以改一个不会让另一个重建。执行角色多了 `bedrock-mantle:*Inference` 等权限 |
@@ -452,8 +454,8 @@ CLI ──(占位 key)──▶ 127.0.0.1:8765 代理 ──(真实 key)──�
 | 定时任务 | 支持 | 支持。由 bot 发起的那一轮要替 owner 管理定时任务，需要 bot 配置 `botActorOwnerBindings` | schedule Actor 只认 botmux 核实过的 owner |
 | 发消息 | 文字、图片、文件、语音、ask 卡片 | 文字和图片（最多 4 张，合计 2 MiB）；带图的最终回复用 `--final` | outbound_message 协议只支持文字和图片 |
 | 语音总结（TTS） | 支持 | 不支持 | 🔊 按钮让模型调用 `botmux send --voice`，协议不允许发语音 |
-| 代码和 git | 本机代码库、git worktree、本机所有凭证 | 卷上 clone 的仓库；git 只读，写 GitHub（分支、提交、PR）走 Gateway 的 MCP 工具；没有 worktree | 有写权限的 token 不进容器；worktree 是本机后端的机制 |
-| MCP 和技能 | 本机 CLI 的全部配置 | Gateway 上的 GitHub、Registry 两个目标，以及从 Registry 同步的技能；本机的 MCP 和技能用不了 | 远端只看得到卷上和 Gateway 上的东西 |
+| 代码和 git | 本机代码库、git worktree、本机所有凭证 | 卷上 clone 的仓库；git 和 gh 用 Identity 里的一份 PAT（推分支、开 PR）；没有 worktree | 本机的凭证不进容器，PAT 的权限单独限定；worktree 是本机后端的机制 |
+| MCP 和技能 | 本机 CLI 的全部配置 | Gateway 上的 Registry 目标，以及从 Registry 同步的技能；本机的 MCP 和技能用不了 | 远端只看得到卷上和 Gateway 上的东西 |
 | Oncall 排查 | 在绑定的项目目录里，能访问本机和内网 | 只有 clone 下来的仓库；容器只能出公网，碰不到本机和内网 | 要查线上数据，得在 Gateway 上挂对应的 MCP，或者打通网络 |
 | 权限模式 | 按 CLI 配置，可以弹出权限确认 | 固定 `bypassPermissions`，不弹确认 | 无人值守运行，实例本身就是隔离边界 |
 | 重启时正在执行的一轮 | 本机后端常驻，进程不随 daemon 退出 | `turn_recovery`：从断点继续拉取结果；最多重复 50 条进度 | 见 2.7 |

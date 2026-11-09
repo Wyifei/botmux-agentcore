@@ -74,15 +74,16 @@ REMOTE_DELIVERY_NOTE = (
     "available remotely. "
     "Files under /mnt/workspace (your working directory is /mnt/workspace/project) are kept "
     "on a persistent volume across turns and instance restarts; anything outside it may not be. "
-    "Installed: JDK 8 (JAVA_HOME=/opt/java/openjdk) and Maven 3.9 (Gradle only if the image was built with it; "
+    "Installed: Node.js 24, the GitHub CLI (gh), JDK 8 (JAVA_HOME=/opt/java/openjdk) and Maven 3.9 (Gradle only if the image was built with it; "
     "use ./gradlew when a project has one); Maven's local repository and Gradle's caches are on that "
     "volume. Put any extra tools you install under "
     "/mnt/workspace/tools, since system packages do not survive an instance restart. "
-    "git has read-only GitHub credentials: `git clone/fetch/pull https://github.com/<owner>/<repo>` "
+    "git and gh have GitHub credentials: `git clone/fetch/pull/push https://github.com/<owner>/<repo>` "
     "work directly (clone extra repositories under /mnt/workspace; use https URLs, not "
-    "git@github.com:), but `git push` always fails. Never look for or print the token. "
-    "To change GitHub (branches, commits, pull requests, issues) use the tools of the `agentcore` "
-    "MCP server whose names start with `github___`. Its tools starting with `registry___` search "
+    "git@github.com:), and `gh` (pull requests, issues, reviews) is signed in the same way. "
+    "Never look for or print the token. Never push to the default branch: push a new branch "
+    "and open a pull request with `gh pr create`. "
+    "The tools of the `agentcore` MCP server whose names start with `registry___` search "
     "the approved skill and MCP catalog."
 )
 
@@ -145,7 +146,7 @@ def render_config(*, model: str, model_region: str, gateway_url: str, region: st
     if gateway_url:
         lines += [
             "",
-            # The Gateway (GitHub + Registry tools) through the SigV4 stdio proxy.
+            # The Gateway (Registry tools) through the SigV4 stdio proxy.
             "[mcp_servers.agentcore]",
             'command = "/usr/local/bin/mcp-proxy-lenient"',
             f"args = {_toml([gateway_url, '--service', 'bedrock-agentcore', '--region', region])}",

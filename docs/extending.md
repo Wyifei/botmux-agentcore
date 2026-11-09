@@ -29,9 +29,9 @@ provider 只认容器的 `/invocations` 接口和事件格式，完全不知道�
 | 容器服务 | `containers/common/botmux_container/service.py` | **原样复用** | 只依赖驱动接口（§3） |
 | 事件日志 | `eventlog.py` | **原样复用** | |
 | 工具 socket、`botmux` 命令、git 凭证 helper | `tools.py`、`bin/botmux`、`bin/git-credential-botmux` | **原样复用** | 驱动只需把 `BOTMUX_TURN_ID` 传给 CLI 子进程（§4.4） |
-| 仓库 clone | `repo.py` | **原样复用** | 只读 PAT、clone 到 `/mnt/workspace/project` |
+| 仓库 clone | `repo.py` | **原样复用** | GitHub PAT、clone 到 `/mnt/workspace/project` |
 | 一轮一个 trace、用量 CLIENT span | `turn_trace.py` | **原样复用** | 只要驱动的收尾事件带上统一格式的用量（§3.2） |
-| GitHub / Registry MCP 代理 | `bin/mcp-proxy-lenient` | **原样复用** | 是个标准的 stdio MCP 服务器，任何支持 stdio MCP 的 CLI 都能用 |
+| Registry MCP 代理 | `bin/mcp-proxy-lenient` | **原样复用** | 是个标准的 stdio MCP 服务器，任何支持 stdio MCP 的 CLI 都能用 |
 | 入口脚本、otelcol | `entrypoint.sh`、`otel-collector-config.yaml` | **基本复用** | CLI 的 metrics 名称和属性不同，`transform/insights` 里的规则和 EMF 维度可能要调整；CLI 不导出 OTLP metrics 时可以不启动 otelcol |
 | 技能同步 | `skills.py` | **要参数化** | 现在写死为 `$CLAUDE_CONFIG_DIR/skills/<name>/SKILL.md`。要改成由驱动给出目标目录；CLI 不支持技能目录时就跳过（§4.6） |
 | AgentCore 入口 | `containers/claude-code/app.py` | **复制后改一行** | 换成新的驱动类，其余（`lifespan`、`_turn_start` / `_turn_end`、`_token_fetcher`）照搬 |
@@ -126,7 +126,7 @@ class MyCliDriver:
 
 ### 4.3 远程运行说明
 
-`REMOTE_DELIVERY_NOTE` 的内容和 CLI 无关，可以原样复用：最终回复自动送达、可以用哪些 `botmux` 子命令、`/mnt/workspace` 以外不持久、git 只读、写 GitHub 要用 `github___` 工具。
+`REMOTE_DELIVERY_NOTE` 的内容和 CLI 无关，可以原样复用：最终回复自动送达、可以用哪些 `botmux` 子命令、`/mnt/workspace` 以外不持久、git 和 gh 有 GitHub 凭证（推新分支、`gh pr create` 开 PR）。
 
 注入方式要换成新 CLI 的机制。不要写进仓库里的 `AGENTS.md`：会把仓库弄脏，而且被提交时还会带进 PR。优先用配置级的指令，或者放在 CLI 用户级配置目录下（也在卷上）。
 
@@ -147,7 +147,7 @@ class MyCliDriver:
 
 ### 4.6 MCP 和技能
 
-- **MCP**：把 `mcp-proxy-lenient <BOTMUX_GATEWAY_URL> --service bedrock-agentcore --region <region>` 配成这个 CLI 的一个 stdio MCP 服务器，环境变量加上 `PYTHONPATH=""` 和 `OTEL_SDK_DISABLED=true`。GitHub 工具声明了 outputSchema、但 Gateway 只返回文本，代理已经处理了这个问题。注意：不同 CLI 给 MCP 工具名加的前缀不同，系统提示词里提到工具名的地方要跟着改。
+- **MCP**：把 `mcp-proxy-lenient <BOTMUX_GATEWAY_URL> --service bedrock-agentcore --region <region>` 配成这个 CLI 的一个 stdio MCP 服务器，环境变量加上 `PYTHONPATH=""` 和 `OTEL_SDK_DISABLED=true`。MCP 工具声明了 outputSchema、但 Gateway 只返回文本时，代理已经处理了这个问题。注意：不同 CLI 给 MCP 工具名加的前缀不同，系统提示词里提到工具名的地方要跟着改。
 - **技能**：`skills.py` 把 Registry 里的 `SKILL.md` 写进 CLI 的技能目录。改造方法：
   1. 把目录作为参数传给 `sync_skills`，由驱动决定；
   2. CLI 支持技能目录时，写到它的用户级技能目录（在卷上）；

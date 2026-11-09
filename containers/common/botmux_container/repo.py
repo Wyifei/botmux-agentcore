@@ -1,11 +1,10 @@
 """Clone the session's repository into the workspace on first use.
 
-The token is a read-only GitHub PAT held in AgentCore Identity (separate from
-the Gateway's read-write PAT, because the CLI can read whatever git is given).
-It is fetched with the workload access token
-the runtime mints for this invocation and passed to git as a one-shot HTTP
-header, so it is never written to .git/config or the environment. Writes back
-to GitHub go through the Gateway's GitHub MCP target.
+The token is the GitHub PAT held in AgentCore Identity, the same one git and
+gh get later through the credential helper (pushes and pull requests). It is
+fetched with the workload access token the runtime mints for this invocation
+and passed to git as a one-shot HTTP header, so it is never written to
+.git/config or the environment.
 """
 from __future__ import annotations
 
@@ -30,9 +29,9 @@ TokenFetcher = Callable[[str], Awaitable[str]]
 log = logging.getLogger("botmux_container.repo")
 
 
-def git_read_provider() -> str:
-    """Identity API-key provider holding the read-only PAT used by git."""
-    return os.environ.get("BOTMUX_GIT_CLONE_PROVIDER", "botmux-github-readonly")
+def git_token_provider() -> str:
+    """Identity API-key provider holding the GitHub PAT used by git and gh."""
+    return os.environ.get("BOTMUX_GIT_TOKEN_PROVIDER", "botmux-github-token")
 
 
 def normalize_repository(raw: Any) -> Optional[dict[str, str]]:
@@ -67,7 +66,7 @@ async def ensure_cloned(project: Path, repository: Any, fetch_token: Optional[To
     if fetch_token is None:
         return {"status": "failed", "error": "no workload access token for this invocation (provider must pass runtimeUserId)"}
     try:
-        token = await fetch_token(git_read_provider())
+        token = await fetch_token(git_token_provider())
     except Exception as e:  # noqa: BLE001 - surfaced to the provider as a status
         # Details (ARNs, service messages) stay in the runtime log; the hello
         # response that crosses to the caller carries only the class name.

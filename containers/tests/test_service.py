@@ -194,11 +194,11 @@ def test_hello_clones_only_into_this_sessions_volume(tmp_path):
     lost, created = run(main())
     assert lost["workspace"] == "lost" and "repository" not in lost
     assert created["workspace"] == "created" and created["repository"]["status"] == "failed"
-    assert calls == ["botmux-github-readonly"]
+    assert calls == ["botmux-github-token"]
 
 
-def test_git_credential_uses_the_latest_invocation_token_and_the_read_only_provider(tmp_path, monkeypatch):
-    monkeypatch.delenv("BOTMUX_GIT_CLONE_PROVIDER", raising=False)
+def test_git_credential_uses_the_latest_invocation_token_and_the_git_token_provider(tmp_path, monkeypatch):
+    monkeypatch.delenv("BOTMUX_GIT_TOKEN_PROVIDER", raising=False)
     svc = Service(tmp_path, FakeDriver())
 
     async def scenario():
@@ -207,7 +207,7 @@ def test_git_credential_uses_the_latest_invocation_token_and_the_read_only_provi
 
         async def fetch(provider):
             asked.append(provider)
-            return "ro-token"
+            return "gh-token"
 
         await svc.handle({"op": "status"}, "rs", fetch)
         other = await svc._git_credential({"protocol": "https", "host": "gitlab.com"})
@@ -217,8 +217,8 @@ def test_git_credential_uses_the_latest_invocation_token_and_the_read_only_provi
     early, other, ok, asked = run(scenario())
     assert early["code"] == "no_token"
     assert other["code"] == "unsupported_host"
-    assert ok == {"outcome": "completed", "username": "x-access-token", "password": "ro-token"}
-    assert asked == ["botmux-github-readonly"]
+    assert ok == {"outcome": "completed", "username": "x-access-token", "password": "gh-token"}
+    assert asked == ["botmux-github-token"]
 
 
 class SteerableDriver(FakeDriver):

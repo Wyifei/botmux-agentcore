@@ -76,12 +76,13 @@ console.log(`  state: gen=${ready.state.generation} ${ready.state.remoteSessionI
 if (process.env.E2E_SCENARIO === 'repo') {
   await turn('turn-1', 'Answer briefly, read-only (do not create branches, commits or PRs): '
     + '1) Is /mnt/workspace/project a git checkout? Give `git remote get-url origin` and the top-level file list. '
-    + '2) Which skills do you have available? Is github-pr-via-gateway among them? '
-    + '3) Using a github___ MCP tool, list the branches of the origin repository.');
+    + '2) Which skills do you have available? Is github-pr among them? '
+    + '3) Using `gh api repos/{owner}/{repo}/branches --jq ".[].name"`, list the branches of the origin repository.');
 } else if (process.env.E2E_SCENARIO === 'git') {
   await turn('turn-1', 'Answer briefly. 1) Run `git clone https://github.com/Wyifei/2048-JAVA.git /mnt/workspace/extra/2048` '
-    + 'and report whether it succeeded and the top-level files. 2) In that clone, create a branch e2e-push-probe and run '
-    + '`git push origin e2e-push-probe`; report the exact error line (it is expected to fail). Do not print any token.');
+    + 'and report whether it succeeded and the top-level files. 2) In that clone, create a branch e2e-push-probe, '
+    + 'run `git push origin e2e-push-probe`, then `gh api repos/{owner}/{repo}/branches/e2e-push-probe --jq .name`, '
+    + 'then `git push origin --delete e2e-push-probe`; report the result of each. Do not print any token.');
 } else if (process.env.E2E_SCENARIO === 'keycheck') {
   // Customer model backend: the turn works, and the agent only sees the placeholder key.
   const final = await turn('turn-1', 'Run `env | grep -i -E "api_key|anthropic|proxy_key|model_backend" | sort` and reply with its exact output, then one sentence.');

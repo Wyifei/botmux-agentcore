@@ -83,7 +83,7 @@
 | D10a | capacity provider 必须设置 `idleInstanceTimeout`（**1800s**） | S8 实测 `StopRuntimeSession` 只停容器，EC2 继续运行，要等这个超时才停。参数只能在创建时设置 | 不设置（关闭的会话最长占着 EC2 14 天） |
 | D11 | provider 没有任务时只是一个空闲的 Node 进程，不做任何轮询 | botmux 的空闲挂起对 remote-runner 不生效，会话 active 期间本机一直有一个 worker 加一个 provider 进程 | — |
 | D12 | 回收记录存 **DynamoDB**，回收任务用 **EventBridge 每小时一次 + Lambda** | 和 provider 所在机器解耦；条件写入防止"恢复会话"和回收竞争 | 本机 SQLite + 定时任务 |
-| D13 | GitHub 用**两份 PAT**：读写 PAT 只给 Gateway，只读 PAT 给容器里的 git | CLI 能读到 git 拿到的任何凭证，读写 token 不能进容器 | 一份 PAT 进容器 |
+| D13 | GitHub 用**两份 PAT**：读写 PAT 只给 Gateway，只读 PAT 给容器里的 git。**已改（2026-11-09）**：去掉 GitHub MCP 目标和读写 PAT，容器里的 git 和 gh 用一份有写权限的 PAT，权限靠 PAT 范围和分支保护限定（technical-design §3.8） | CLI 能读到 git 拿到的任何凭证，读写 token 不能进容器 | 一份 PAT 进容器 |
 | D14 | 远端资源确定不在时，rebuild 直接失败；reattach（含 `/close` 走的恢复）进入**墓碑状态**：报告 ready，每一轮都失败并提示先 `/close` | 否则 `/close` 永远完成不了，会话卡在 active | reattach 也失败（会话无法关闭） |
 | D15 | 容器给每一轮建一个根 span `botmux.turn`，关掉 `/invocations` 的 HTTP span | provider 每秒 poll 一次，按 HTTP 请求记 trace 会把一个会话拆成成百上千个 trace | 每个请求一个 trace |
 

@@ -36,10 +36,7 @@ new BotmuxAgentCoreStack(app, ctx('stackName') ?? 'BotmuxAgentCore', {
     hostInstanceType: ctx('hostInstanceType') ?? 't4g.large',
     hostVolumeGiB: ctx('hostVolumeGiB') ?? 30,
     botmuxVersion: ctx('botmuxVersion') ?? '',
-    githubTargetEnabled: ctx('githubTargetEnabled') === true,
-    githubPatProviderArn: ctx('githubPatProviderArn'),
-    githubPatSecretArn: ctx('githubPatSecretArn'),
-    githubReadOnlyProviderArn: ctx('githubReadOnlyProviderArn'),
-    githubReadOnlySecretArn: ctx('githubReadOnlySecretArn'),
+    githubTokenProviderArn: ctx('githubTokenProviderArn'),
+    githubTokenSecretArn: ctx('githubTokenSecretArn'),
   },
 });
