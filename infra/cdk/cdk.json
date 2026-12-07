@@ -24,6 +24,6 @@
     "botmux:claudeModelBackend": null,
     "botmux:codexModelBackend": null,
     "botmux:imageWithGradle": false,
-    "botmux:microvmAgents": ["claude"]
+    "botmux:microvmAgents": ["claude", "codex"]
   }
 }
