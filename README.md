@@ -116,19 +116,7 @@ agent 的工作目录是 `/mnt/workspace/project`。
 | Claude Code | `botmux:model`，默认 `global.anthropic.claude-sonnet-5-5`，在部署区域调用。账号要已开通这个模型 | LiteLLM 的 Anthropic Messages 接口（`/v1/messages`） |
 | Codex | `botmux:codexModel`，默认 `openai.gpt-6.1-sol`，经 Bedrock 的 OpenAI 兼容接口（bedrock-mantle）在 `botmux:codexModelRegion`（默认 **us-east-1**）调用。**提示词和文件内容会发到这个区域** | LiteLLM 的 OpenAI Responses 接口（`/v1/responses`） |
 | 凭证 | 不需要 key，用 runtime 的执行角色 | LiteLLM 的 virtual key，存在 AgentCore Identity 里，agent 拿不到 |
-| 准备工作 | 见下面的"Bedrock 数据保留" | 见[换成 LiteLLM](#换成-litellm) |
-
-**Bedrock 数据保留（用 Bedrock 跑 Codex 时必须检查）**：Bedrock 按区域设置数据保留模式。Codex 用的 GPT 模型不允许 `none`（零数据保留），如果 `codexModelRegion` 的 bedrock-mantle 设成了 `none`，Codex 每一轮都会报 `data retention mode 'none' is not available for this model`。注意 bedrock-mantle 的设置和 Bedrock 控制台 / 控制面的设置是**分开的**，要单独查：
-
-```bash
-eval "$(aws configure export-credentials --format env)"
-curl -s --aws-sigv4 "aws:amz:us-east-1:bedrock-mantle" \
-  --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" -H "x-amz-security-token: $AWS_SESSION_TOKEN" \
-  https://bedrock-mantle.us-east-1.api.aws/v1/data_retention
-# {"mode":"none",...} 时 Codex 用不了；客户确认可以接受后，用 PUT 同一地址、body {"mode":"default"} 修改
-```
-
-改成 `default` 影响这个账号在该区域经 bedrock-mantle 的所有调用：不允许 `none` 的模型，AWS 可能为了滥用检测保留数据（不会发给模型提供方）。详见 [Bedrock 数据保留文档](https://docs.aws.amazon.com/bedrock/latest/userguide/data-retention.html)。
+| 准备工作 | 账号已开通对应的模型 | 见[换成 LiteLLM](#换成-litellm) |
 
 ### 飞书
 
@@ -356,7 +344,7 @@ CLI ──(占位 key)──▶ 容器内的模型代理 127.0.0.1:8765 ──(v
 ### 注意事项
 
 - **只对新会话生效**：改了后端的话题要 `/close` 后重新开始。删掉 Identity 里的凭证后，还在用它的会话会失败。
-- **数据流向变了**：换成 LiteLLM 后，模型调用不再经过 Bedrock，提示词和文件内容发给 LiteLLM 及它背后的模型。上面的 Bedrock 数据保留设置、`codexModelRegion` 对这种 CLI 不再起作用。
+- **数据流向变了**：换成 LiteLLM 后，模型调用不再经过 Bedrock，提示词和文件内容发给 LiteLLM 及它背后的模型。Bedrock 的设置（比如 `codexModelRegion`）对这种 CLI 不再起作用。
 - **用量和费用**：卡片和 CloudWatch 上的 token 数照常显示（来自 CLI 自己的统计）。Claude Code 估算的费用按模型名计算，模型名不是 Anthropic 官方名字时不准，以 LiteLLM 后台为准。
 - **bot 里的模型名**：bot 配置或 botmux 的模型设置如果指定了模型，也要用 LiteLLM 里的名字。
 - **后台小模型**：如果 LiteLLM 日志里出现找不到 `claude-haiku-*` 之类模型名的请求，说明 Claude Code 在用默认的小模型做后台任务，在 `model_list` 里给这个名字也配一个映射即可。
@@ -570,7 +558,7 @@ E2E_SCENARIO=keycheck node test/e2e-agentcore.mjs
 | 报"无法启动 Remote Runner：找不到可执行文件「botmux-remote-runner」" | 这个 bot 还没接到 AgentCore，运行 `configure-bot.sh --agent claude`（或 `codex`） |
 | 报"找不到可执行文件「…/botmux-agentcore-runner.mjs」"，日志里是 `EACCES` | 从 S3 同步下来的文件不带执行权限。运行 `update.sh` 或 `configure-bot.sh` 会自动补上 |
 | 第一条消息很久没有输出 | 冷启动正常要 55–100 秒；超过 5 分钟会报超时，到 `~/.botmux/logs/` 里找 `[agentcore-runner]` 开头的行 |
-| Codex 报 `data retention mode 'none' is not available for this model` | `codexModelRegion` 的 bedrock-mantle 数据保留模式是 `none`，见[选择模型后端](#选择模型后端)里的"Bedrock 数据保留" |
+| Codex 报 `data retention mode 'none' is not available for this model` | `codexModelRegion` 的 Bedrock（bedrock-mantle）数据保留模式是 `none`，而 GPT 模型不允许 `none`。要改账号的数据保留设置，或者让 Codex 改用 LiteLLM |
 | Codex 报 `codex exited with code 1 … list_turns is not supported yet` | 这个 bot 接的是 Codex 的 microVM runtime，Codex 不能用 microVM。改回 EC2：`configure-bot.sh --agent codex`，然后在新话题里继续 |
 | 用 LiteLLM 时报 401 / 403 | key 或请求头不对：确认 Identity 里存的是 LiteLLM virtual key，请求头和前缀与 LiteLLM 的要求一致（`Authorization: Bearer <key>`）。换 key 用 `update-api-key-credential-provider` |
 | 用 LiteLLM 时报 502 `backend unreachable` | runtime 连不上 LiteLLM，检查网络（见[准备 LiteLLM](#第一步准备-litellm)） |
