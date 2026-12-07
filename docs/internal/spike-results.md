@@ -1,5 +1,7 @@
 # 阶段 0 验证记录
 
+> **内部开发记录，不是使用文档。** 这里记的是开发过程中的计划、决策和实测（截至 2026-11），部分内容已经过期，账号和资源 ID 也是开发账号的。使用和部署以 [README](../../README.md) 和[技术设计](../technical-design.md)为准。交付给客户时可以删除 `docs/internal/` 整个目录。
+
 ## 账号级设置（2026-10-26）
 
 - `ap-southeast-1` 新增了 CloudWatch Logs 资源策略 `TransactionSearchXRayAccess`：允许 `xray.amazonaws.com` 往 `aws/spans` 和 `/aws/application-signals/data` 写日志。

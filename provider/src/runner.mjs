@@ -1,7 +1,7 @@
 // botmux.remote-runner v1 provider backed by Amazon Bedrock AgentCore Runtime.
 //
 // One provider process serves one botmux session. It translates protocol
-// commands into container ops (docs/container-api.md) on the session's
+// commands into container ops (docs/technical-design.md §3.2) on the session's
 // AgentCore runtime session, and container events back into protocol events.
 // It holds no durable state of its own beyond the reclaim ledger: everything
 // needed to resume lives in the backend state botmux persists.
@@ -656,7 +656,7 @@ export class Runner {
       this.fail(null, 'cancelled', 'turn cancelled because the session was closed', { turnId: turn.turnId, status: 'cancelled' });
     }
     // Stop only: the EBS volume is kept for "恢复会话"; the reaper deletes it
-    // after the retention period (PLAN.md D10). The instance itself stops at
+    // after the retention period (docs/internal/plan.md D10). The instance itself stops at
     // the capacity provider's idleInstanceTimeout (D10a).
     await this.client.stopSession(this.target).catch(error => {
       // Nothing running in the session is the state we want.

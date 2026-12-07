@@ -5,7 +5,7 @@
 - **Remote Runner provider**：和 botmux 跑在同一台机器上（AWS 上的 botmux 主机，或者本机）的 Node 进程，实现 botmux 的 `remote-runner` 协议，把 botmux 的会话和每一轮对话映射到 AgentCore Runtime。
 - **Claude Code 容器**：把 Claude Code 封装成一个 AgentCore Runtime，在 Instances 计算类型上为每个话题提供独立的实例和持久工作区。
 
-架构、使用方式和部署见 [`README.md`](../README.md)。设计决策的来由见 [`PLAN.md`](../PLAN.md)，阶段 0 对 AgentCore 行为的实测见 [`spike-results.md`](spike-results.md)。
+架构、使用方式和部署见 [`README.md`](../README.md)。开发过程中的设计决策和对 AgentCore 行为的实测，记在 [`internal/`](internal/) 下（内部记录，部分已过期）。
 
 ## 1. 设计约束
 
@@ -372,6 +372,10 @@ Codex 不报告上下文窗口的占用，所以不填 `context`。
 **trace**：Codex 没有 OpenInference 插桩，驱动自己生成 span：一个 AGENT span（`Codex.exec`）包住整轮，每个工具调用一个 TOOL span，都挂在 `botmux.turn` 下面。控制台汇总用的 CLIENT span 照常由 `turn_trace.py` 根据收尾事件的用量补上。
 
 **日志**：Codex 的 stderr 逐行以 `[codex]` 开头写进容器日志，同时保留最后 20 行，用在失败信息里。
+
+**microVM 上不能用**（2026-12-07 实测）：Codex 把会话索引存在 `CODEX_HOME` 下的 SQLite 数据库 `state_5.sqlite` 里，`codex exec resume` 要靠它找到上一轮。microVM 的会话存储在 VM 里是 NFSv4.0 挂载（`127.0.0.1:/export`，`local_lock=none`），SQLite 用不了文件锁：数据库文件一直是 0 字节，直接用 SQLite 也报 `database is locked`。所以每个话题的第一轮正常，从第二轮起 resume 失败（`thread/resume failed: list_turns is not supported yet`）。EC2 runtime 的工作区是 EBS 卷，没有这个问题。
+
+可行的改法（没有实现）：microVM 上设置 `CODEX_SQLITE_HOME` 把数据库放到本地磁盘（比如 `/tmp/botmux-sqlite`）；每轮开始前，本地没有数据库时从 `/mnt/workspace/.botmux/codex-sqlite/` 复制回来；每轮结束后（包括被中断、被取消），先用 `sqlite3` 打开本地数据库，回滚未完成的事务、执行 `PRAGMA wal_checkpoint(TRUNCATE)`，再写临时文件、改名覆盖，保存回会话存储。另一种办法是给 microVM runtime 挂 EFS（支持完整的文件锁）。
 
 ### 3.11 客户自己的模型后端（模型代理）
 

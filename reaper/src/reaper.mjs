@@ -1,6 +1,6 @@
 // Reaper: reclaims AgentCore sessions that botmux no longer needs.
 //
-// Rules (PLAN.md 阶段 5):
+// Rules (docs/technical-design.md §4):
 //   1. closed for longer than RETENTION_DAYS → DeleteCapacityProviderSession
 //      (frees the EBS volume kept for "恢复会话"), ledger → deleted.
 //   2. active but idle for longer than STALE_DAYS → warn only.

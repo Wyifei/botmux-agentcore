@@ -163,7 +163,8 @@ def ask_model(agent: str, old: dict, region: str, name_prefix: str) -> dict:
                 check=lambda v: None if v else "模型名不能为空")
     header = ask("    key 放在哪个请求头", old_backend.get("authHeader", spec["header"]))
     prefix = ask("    请求头值的前缀（- 表示无）", old_backend.get("authPrefix", spec["prefix"]) or "-")
-    prefix = "" if prefix == "-" else prefix
+    # Input is stripped, so "Bearer " arrives as "Bearer": the value needs its separating space back.
+    prefix = "" if prefix == "-" else prefix if prefix.endswith(" ") else f"{prefix} "
 
     # The key lives only in AgentCore Identity (which keeps it in a managed
     # Secrets Manager secret); cdk.json gets the ARNs, never the key.

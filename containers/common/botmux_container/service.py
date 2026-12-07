@@ -1,6 +1,6 @@
 """The `/invocations` op dispatcher shared by every agent container.
 
-Ops (see docs/container-api.md): hello, start_turn, poll, cancel_turn, status,
+Ops (see docs/technical-design.md §3.2): hello, start_turn, poll, cancel_turn, status,
 tool_result, and for the provider's Web terminal inject_input / interrupt_turn.
 A turn runs as a background asyncio task; its events go to the per-turn
 EventLog on the session workspace, and the provider pulls them with `poll`.

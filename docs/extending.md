@@ -115,7 +115,7 @@ class MyCliDriver:
 几个实现要点：
 - **子进程一定要管住**：读 stdout 用逐行异步读取；进程非零退出、又没发出完成事件时，要发 `failure`。
 - **cached tokens 的口径**：Codex 的 usage 里缓存的输入 token 是单独一项。合成 `in` 时要先确认它是不是已经包含在 input 里，避免重复相加。
-- **用录下来的真实输出做快照测试**：把一轮真实运行的 JSONL 保存成测试数据，测映射逻辑（PLAN 阶段 4 的计划）。
+- **用录下来的真实输出做快照测试**：把一轮真实运行的 JSONL 保存成测试数据，测映射逻辑（Codex 的快照数据在 `containers/tests/fixtures/codex/`）。
 
 ### 4.2 会话接续
 
@@ -179,7 +179,7 @@ class MyCliDriver:
 ### 5.3 可观测性
 
 - `turn_trace.py` 的根 span 和 CLIENT 用量 span 不用改。
-- **AGENT / TOOL span 要自己补**：OpenInference 现在没有 Codex、OpenCode 的插桩，trace 里只会有根 span 和用量 span。可以在驱动里根据 §4.1 映射出来的工具事件，自己开 TOOL span（`openinference.span.kind=TOOL`，带输入输出），再加一个 AGENT span 包住整轮。这就是 PLAN 里 `codex_otel_mapper.py` 的计划。
+- **AGENT / TOOL span 要自己补**：OpenInference 现在没有 Codex、OpenCode 的插桩，trace 里只会有根 span 和用量 span。可以在驱动里根据 §4.1 映射出来的工具事件，自己开 TOOL span（`openinference.span.kind=TOOL`，带输入输出），再加一个 AGENT span 包住整轮。Codex 驱动就是这么做的（`codex_driver.py` 的 `_Spans`）。
 - CLI 自带的 OTLP trace 一般是它内部的 span，不是模型调用或工具调用，不能直接用；默认关掉。
 
 ## 6. CDK 和 bot 配置
