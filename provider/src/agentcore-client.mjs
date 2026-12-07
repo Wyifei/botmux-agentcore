@@ -38,7 +38,7 @@ export class AgentCoreClient {
         region,
         credentials: refreshingCredentials(),
         maxAttempts: 1,
-        // A cold `hello` provisions an EC2 instance (~55–100s, spike S1/S8b).
+        // A cold `hello` provisions an EC2 instance (~55–100s).
         requestHandler: new NodeHttpHandler({ requestTimeout: this.requestTimeoutMs, connectionTimeout: 30_000 }),
       }));
     }

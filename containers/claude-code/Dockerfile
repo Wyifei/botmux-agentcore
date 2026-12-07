@@ -99,7 +99,7 @@ ENV PATH=/opt/app-venv/bin:/opt/java/openjdk/bin:/opt/maven/bin:/opt/gradle/bin:
 # DOCKER_CONTAINER makes BedrockAgentCoreApp bind 0.0.0.0 even where /.dockerenv is absent.
 # IS_SANDBOX lets Claude Code use bypassPermissions as root: on AgentCore
 # Instances that root has no Linux capabilities, and the session's EC2
-# instance is the isolation boundary (docs/internal/spike-results.md, S6).
+# instance is the isolation boundary.
 # No HTTP server spans: the provider polls /invocations every second, so each
 # turn is traced from its own root span instead (botmux_container/turn_trace.py).
 

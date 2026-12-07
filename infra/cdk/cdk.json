@@ -1,7 +1,7 @@
 {
   "app": "node bin/app.mjs",
   "context": {
-    "botmux:account": "870414140965",
+    "botmux:account": "123456789012",
     "botmux:region": "ap-northeast-1",
     "botmux:namePrefix": "botmux",
     "botmux:instanceTypes": [

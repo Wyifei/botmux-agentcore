@@ -9,3 +9,4 @@ node_modules/
 .holmes/
 .protoshield/
 cdk.json.bak
+infra/cdk/outputs.json

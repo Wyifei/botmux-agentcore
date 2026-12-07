@@ -1,5 +1,0 @@
-{
-  "note": "阶段 0 的新加坡（ap-southeast-1）手工资源已于 2026-10-26 全部删除，并迁移到东京（ap-northeast-1），改由 infra/cdk 管理。",
-  "region": "ap-southeast-1",
-  "deletedAt": "2026-10-26"
-}

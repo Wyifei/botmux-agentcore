@@ -538,7 +538,7 @@ export class BotmuxAgentCoreStack extends Stack {
           },
           vpcConfiguration: { subnets: privateSubnets, securityGroups: [securityGroup.securityGroupId] },
           // idleInstanceTimeout is what actually stops the EC2 instance:
-          // StopRuntimeSession only restarts the container (spike S8).
+          // StopRuntimeSession only restarts the container.
           lifecycleConfiguration: { idleInstanceTimeout: compute.instanceIdleSeconds, maxLifetime: MAX_LIFETIME_SECONDS },
           volumes: [{ ebsConfiguration: { name: WORKSPACE_VOLUME, sizeGiB: compute.workspaceGiB, volumeType: 'gp3', encrypted: true } }],
         },

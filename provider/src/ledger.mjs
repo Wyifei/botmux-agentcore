@@ -2,7 +2,7 @@
 //
 // AgentCore has no API that lists the sessions of a capacity provider, and
 // invoking a deleted runtimeSessionId silently provisions a fresh instance
-// with an empty volume (spike S10). The ledger is therefore the authority the
+// with an empty volume. The ledger is therefore the authority the
 // provider consults BEFORE invoking on resume, and the input of the reaper.
 //
 // Two backends with the same async interface:

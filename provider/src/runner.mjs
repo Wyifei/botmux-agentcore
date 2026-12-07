@@ -283,7 +283,7 @@ export class Runner {
     const record = await this.ledger.get(ps.runtimeSessionId);
     if (record?.status === 'deleted') {
       // Checked BEFORE invoking: a deleted id would silently provision a new,
-      // empty instance (spike S10).
+      // empty instance.
       return this.remoteGone(command, state, 'workspace_expired', rebuild,
         '远端工作区已过期并被清理（会话关闭超过保留期）。');
     }
@@ -656,8 +656,8 @@ export class Runner {
       this.fail(null, 'cancelled', 'turn cancelled because the session was closed', { turnId: turn.turnId, status: 'cancelled' });
     }
     // Stop only: the EBS volume is kept for "恢复会话"; the reaper deletes it
-    // after the retention period (docs/internal/plan.md D10). The instance itself stops at
-    // the capacity provider's idleInstanceTimeout (D10a).
+    // after the retention period. The instance itself stops at
+    // the capacity provider's idleInstanceTimeout.
     await this.client.stopSession(this.target).catch(error => {
       // Nothing running in the session is the state we want.
       if (error?.name !== 'ResourceNotFoundException') throw error;

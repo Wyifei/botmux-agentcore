@@ -14,7 +14,6 @@
 | [`docs/technical-design.md`](docs/technical-design.md) | 实现细节：provider、容器、模型代理、可观测性、和原生 botmux 的功能差异、以后怎么接飞书等 MCP |
 | [`docs/extending.md`](docs/extending.md) | 再接入其他 CLI（比如 OpenCode）的方法 |
 | [`examples/bots.json.example`](examples/bots.json.example) | botmux 的 bot 配置示例 |
-| `docs/internal/` | 开发过程中的计划和实测记录，内部参考，部分已过期，交付时可以删除 |
 
 ## 架构
 
@@ -139,7 +138,7 @@ agent 的工作目录是 `/mnt/workspace/project`。
 
 ### 1. 获取代码
 
-拿到本仓库后，在根目录执行下面的步骤。仓库里的 `infra/cdk/cdk.json`、`cdk.context.json`、`outputs.json` 带着开发账号的值，部署向导会用你当前的 AWS 账号覆盖 `cdk.json`；`cdk.context.json`、`outputs.json` 会在首次部署时按你的账号重新生成。
+拿到本仓库后，在根目录执行下面的步骤。`infra/cdk/cdk.json` 里的 `botmux:account` 是占位值，部署向导会换成你当前的 AWS 账号；`cdk.context.json` 和 `outputs.json` 会在首次部署时按你的账号生成。
 
 **用 LiteLLM 的话**，先按[换成 LiteLLM](#换成-litellm) 的"第一步"准备好 LiteLLM 的地址、模型名和 key，再运行向导。
 
