@@ -97,45 +97,6 @@ def test_unknown_turn_is_rejected_without_emitting():
     assert code == 1 and "no_active_turn" in err and events == []
 
 
-HELPER = ROOT / "common" / "bin" / "git-credential-botmux"
-
-
-async def run_helper(socket_path, stdin, turn_id="om_1"):
-    # Test harness: runs this repo's git credential helper (argv list, no shell).
-    proc = await asyncio.create_subprocess_exec(
-        sys.executable, str(HELPER), "get",
-        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        env={**os.environ, "BOTMUX_TOOL_SOCKET": socket_path, "BOTMUX_TURN_ID": turn_id},
-    )
-    out, err = await proc.communicate(stdin.encode())
-    return proc.returncode, out.decode(), err.decode()
-
-
-def test_git_credential_helper_is_answered_locally_and_only_during_a_turn():
-    async def main():
-        events, asked = [], []
-        sock = os.path.join(tempfile.mkdtemp(), "t.sock")
-
-        async def credential(body):
-            asked.append(body)
-            return {"outcome": "completed", "username": "x-access-token", "password": "ro-token"}
-
-        bridge = ToolBridge({"om_1": events.append}.get, socket_path=sock, local={"git_credential": credential})
-        await bridge.start()
-        try:
-            ok = await run_helper(sock, "protocol=https\nhost=github.com\npath=o/r.git\n")
-            other_turn = await run_helper(sock, "protocol=https\nhost=github.com\n", turn_id="om_2")
-        finally:
-            await bridge.stop()
-        return ok, other_turn, events, asked
-
-    ok, other_turn, events, asked = asyncio.run(main())
-    assert ok[1] == "username=x-access-token\npassword=ro-token\n"
-    assert asked == [{"protocol": "https", "host": "github.com"}]
-    assert events == [], "credentials must never enter the turn's event log"
-    assert other_turn[1] == "" and "no_active_turn" in other_turn[2]
-
-
 def test_bridge_errors_reach_the_cli_as_class_names_only(caplog):
     def broken_emit(_event):
         raise RuntimeError("AccessDenied on arn:aws:bedrock-agentcore:region:123:runtime/x")

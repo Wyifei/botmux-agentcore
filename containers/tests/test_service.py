@@ -176,49 +176,33 @@ def test_unknown_op_and_bad_payload(tmp_path):
     assert run(svc.handle({"op": "poll", "turnId": "missing", "sinceSeq": 0}))["error"]["code"] == "unknown_turn"
 
 
-def test_hello_clones_only_into_this_sessions_volume(tmp_path):
-    calls = []
-
-    async def fetch(provider):
-        calls.append(provider)
-        raise RuntimeError("stop before git")
-
-    async def main():
-        svc = Service(tmp_path, FakeDriver())
-        lost = await svc.handle({"op": "hello", "botmuxSessionId": "s1", "expectExisting": True,
-                                 "repository": {"url": "acme/app"}}, None, fetch)
-        created = await svc.handle({"op": "hello", "botmuxSessionId": "s1",
-                                    "repository": {"url": "acme/app"}}, None, fetch)
-        return lost, created
-
-    lost, created = run(main())
-    assert lost["workspace"] == "lost" and "repository" not in lost
-    assert created["workspace"] == "created" and created["repository"]["status"] == "failed"
-    assert calls == ["botmux-github-token"]
-
-
-def test_git_credential_uses_the_latest_invocation_token_and_the_git_token_provider(tmp_path, monkeypatch):
-    monkeypatch.delenv("BOTMUX_GIT_TOKEN_PROVIDER", raising=False)
+def test_api_key_uses_the_latest_invocation_token(tmp_path):
     svc = Service(tmp_path, FakeDriver())
 
     async def scenario():
-        early = await svc._git_credential({"protocol": "https", "host": "github.com"})
+        try:
+            await svc.api_key("customer-llm-key")
+            early = None
+        except RuntimeError as e:
+            early = str(e)
         asked = []
 
-        async def fetch(provider):
-            asked.append(provider)
-            return "gh-token"
+        def fetcher(tag):
+            async def fetch(provider):
+                asked.append((tag, provider))
+                return f"key-{tag}"
+            return fetch
 
-        await svc.handle({"op": "status"}, "rs", fetch)
-        other = await svc._git_credential({"protocol": "https", "host": "gitlab.com"})
-        ok = await svc._git_credential({"protocol": "https", "host": "github.com"})
-        return early, other, ok, asked
+        await svc.handle({"op": "status"}, "rs", fetcher("first"))
+        await svc.handle({"op": "status"}, "rs", fetcher("second"))
+        # An invocation without a token keeps the last one.
+        await svc.handle({"op": "status"}, "rs", None)
+        return early, await svc.api_key("customer-llm-key"), asked
 
-    early, other, ok, asked = run(scenario())
-    assert early["code"] == "no_token"
-    assert other["code"] == "unsupported_host"
-    assert ok == {"outcome": "completed", "username": "x-access-token", "password": "gh-token"}
-    assert asked == ["botmux-github-token"]
+    early, key, asked = run(scenario())
+    assert early == "no workload access token yet"
+    assert key == "key-second"
+    assert asked == [("second", "customer-llm-key")]
 
 
 class SteerableDriver(FakeDriver):

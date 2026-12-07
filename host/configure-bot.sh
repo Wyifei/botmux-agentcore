@@ -3,15 +3,14 @@
 # after `botmux setup`; safe to run again (for example after a deploy that
 # replaced the runtime: the values are read from the stack every time).
 #
-#   configure-bot.sh --agent claude|codex [--compute ec2|microvm] [--app-id cli_xxx]
-#                    [--git-repo owner/repo] [--git-branch main] [--no-restart]
+#   configure-bot.sh --agent claude|codex [--compute ec2|microvm] [--app-id cli_xxx] [--no-restart]
 #
 # --agent (required) picks the CLI; --compute picks its EC2 runtime (default)
 # or its microVM runtime (deployed with botmux:microvmAgents). One CLI can
 # serve two bots, one per compute type: run this once per bot. Without --app-id it
 # picks the bot whose cliId is remote-runner, or the only bot in bots.json.
-# Fields the script does not own (larkAppSecret, allowedUsers, extra env such
-# as AGENTCORE_GIT_REPO) are kept.
+# Fields the script does not own (larkAppSecret, allowedUsers, env added by
+# hand) are kept.
 set -euo pipefail
 
 OPT="${BOTMUX_AGENTCORE_DIR:-/opt/botmux-agentcore}"
@@ -41,16 +40,14 @@ CAPABILITIES='["start","resume","turn","cancel","detach","reattach","status",
 
 die() { echo "configure-bot: $*" >&2; exit 1; }
 
-AGENT="" COMPUTE=ec2 APP_ID="" GIT_REPO="" GIT_BRANCH="" RESTART=1
+AGENT="" COMPUTE=ec2 APP_ID="" RESTART=1
 while [ $# -gt 0 ]; do
   case "$1" in
     --agent) AGENT="${2:?}"; shift 2 ;;
     --compute) COMPUTE="${2:?}"; shift 2 ;;
     --app-id) APP_ID="${2:?}"; shift 2 ;;
-    --git-repo) GIT_REPO="${2:?}"; shift 2 ;;
-    --git-branch) GIT_BRANCH="${2:?}"; shift 2 ;;
     --no-restart) RESTART=0; shift ;;
-    -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
     *) die "unknown option: $1 (see --help)" ;;
   esac
 done
@@ -97,7 +94,7 @@ cp -p "$BOTS" "$backup"
 tmp=$(mktemp)
 jq --arg app "$APP_ID" --arg provider "$ENTRY" --arg display "$DISPLAY_NAME" --argjson caps "$CAPABILITIES" \
    --arg arn "$RUNTIME_ARN" --arg cp "$CAPACITY_PROVIDER_ID" --arg table "$LEDGER_TABLE" \
-   --arg region "$AWS_REGION" --arg repo "$GIT_REPO" --arg branch "$GIT_BRANCH" '
+   --arg region "$AWS_REGION" '
   map(if .larkAppId != $app then . else
     . + {
       cliId: "remote-runner",
@@ -115,9 +112,7 @@ jq --arg app "$APP_ID" --arg provider "$ENTRY" --arg display "$DISPLAY_NAME" --a
         AGENTCORE_LEDGER_TABLE: $table,
         AWS_REGION: $region
       }
-      + (if $cp != "" then {AGENTCORE_CAPACITY_PROVIDER_ID: $cp} else {} end)
-      + (if $repo != "" then {AGENTCORE_GIT_REPO: $repo} else {} end)
-      + (if $branch != "" then {AGENTCORE_GIT_BRANCH: $branch} else {} end))
+      + (if $cp != "" then {AGENTCORE_CAPACITY_PROVIDER_ID: $cp} else {} end))
   end)' "$BOTS" > "$tmp"
 install -m 600 "$tmp" "$BOTS"
 rm -f "$tmp"

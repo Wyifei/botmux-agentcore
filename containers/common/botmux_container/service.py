@@ -20,7 +20,6 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional, Protocol
 
 from .eventlog import TURN_ID_RE, EventLog
-from .repo import TokenFetcher, ensure_cloned, git_token_provider
 from .tools import ToolBridge
 
 log = logging.getLogger("botmux_container")
@@ -32,6 +31,8 @@ MAX_INJECT_CHARS = 8000
 INTERRUPT_GRACE_S = 10
 
 Emit = Callable[[dict[str, Any]], None]
+# Fetches an API key from AgentCore Identity by credential provider name.
+TokenFetcher = Callable[[str], Awaitable[str]]
 
 
 @dataclass
@@ -86,7 +87,7 @@ class Service:
         # Token fetcher of the latest invocation: the workload access token it
         # wraps is minted per invocation, and polls keep it fresh during a turn.
         self._fetch_token: Optional[TokenFetcher] = None
-        self.tools = ToolBridge(self._emitters.get, local={"git_credential": self._git_credential})
+        self.tools = ToolBridge(self._emitters.get)
 
     # ── paths ────────────────────────────────────────────────────────────
     @property
@@ -130,7 +131,7 @@ class Service:
         if fetch_token is not None:
             self._fetch_token = fetch_token
         try:
-            result = await handler(payload, {"runtime_session_id": runtime_session_id, "fetch_token": fetch_token})
+            result = await handler(payload, {"runtime_session_id": runtime_session_id})
         except OpError as e:
             return _error(e.code, e.message)
         except Exception as e:  # noqa: BLE001 - the caller needs a structured error, not a 500
@@ -146,35 +147,17 @@ class Service:
             raise RuntimeError("no workload access token yet")
         return await self._fetch_token(provider_name)
 
-    async def _git_credential(self, body: dict[str, Any]) -> dict[str, Any]:
-        """GitHub token for the git credential helper (bin/git-credential-botmux)."""
-        if body.get("protocol") != "https" or body.get("host") != "github.com":
-            return {"outcome": "rejected", "code": "unsupported_host", "message": "only https://github.com is served"}
-        if self._fetch_token is None:
-            return {"outcome": "rejected", "code": "no_token", "message": "no workload access token yet"}
-        try:
-            token = await self._fetch_token(git_token_provider())
-        except Exception as e:  # noqa: BLE001 - git just sees no credential
-            log.warning("git credential fetch failed: %s: %s", type(e).__name__, e)
-            return {"outcome": "failed", "code": "token_fetch_failed", "message": f"token fetch failed ({type(e).__name__})"}
-        return {"outcome": "completed", "username": "x-access-token", "password": token}
-
     # ── ops ──────────────────────────────────────────────────────────────
-    async def _hello(self, p: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    async def _hello(self, p: dict[str, Any], _ctx: dict[str, Any]) -> dict[str, Any]:
         botmux_session_id = p.get("botmuxSessionId")
         if not isinstance(botmux_session_id, str) or not SESSION_ID_RE.match(botmux_session_id):
             raise OpError("bad_request", "botmuxSessionId is required")
         expect_existing = p.get("expectExisting") is True
-        workspace_state = self._check_marker(botmux_session_id, expect_existing)
-        result = {
+        return {
             "agentKind": self.driver.agent_kind,
             "cliVersion": self.driver.cli_version(),
-            "workspace": workspace_state,
+            "workspace": self._check_marker(botmux_session_id, expect_existing),
         }
-        if workspace_state != "lost" and p.get("repository") is not None:
-            # Never clone into a volume that is not this session's.
-            result["repository"] = await ensure_cloned(self.workspace / "project", p["repository"], ctx["fetch_token"])
-        return result
 
     def _check_marker(self, botmux_session_id: str, expect_existing: bool) -> str:
         if self._marker.exists():

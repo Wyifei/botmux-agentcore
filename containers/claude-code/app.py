@@ -66,7 +66,7 @@ def _token_fetcher():
 
     async def fetch(provider_name: str) -> str:
         client = IdentityClient(os.environ.get("AWS_REGION", ""))
-        # Called from hello (clone) and the git credential helper, outside any
+        # Called by the model proxy (the own model backend's key), outside any
         # turn's trace: untraced, or each call would be a one-span trace.
         with untraced():
             return await client.get_api_key(provider_name=provider_name, agent_identity_token=wat)

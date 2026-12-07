@@ -18,7 +18,7 @@ botmux ⇄ provider ⇄ AgentCore Runtime ⇄ 容器服务（Service）⇄ 驱�
          ── 和 CLI 无关 ──────────────────────────────────    ── 每种 CLI 一份 ──
 ```
 
-provider 只认容器的 `/invocations` 接口和事件格式，完全不知道背后是哪个 CLI；容器服务负责事件日志、工具 socket、clone、trace 这些通用工作。**每种 CLI 要写的只有驱动，以及镜像和配置。**
+provider 只认容器的 `/invocations` 接口和事件格式，完全不知道背后是哪个 CLI；容器服务负责事件日志、工具 socket、技能同步、trace 这些通用工作。**每种 CLI 要写的只有驱动，以及镜像和配置。**
 
 ## 2. 复用清单
 
@@ -28,8 +28,7 @@ provider 只认容器的 `/invocations` 接口和事件格式，完全不知道�
 | 回收记录、回收 Lambda | `provider/src/ledger.mjs`、`reaper/` | **原样复用** | 回收 Lambda 支持多个 capacity provider（`CAPACITY_PROVIDER_IDS`），只要把新的 ID 加进去 |
 | 容器服务 | `containers/common/botmux_container/service.py` | **原样复用** | 只依赖驱动接口（§3） |
 | 事件日志 | `eventlog.py` | **原样复用** | |
-| 工具 socket、`botmux` 命令、git 凭证 helper | `tools.py`、`bin/botmux`、`bin/git-credential-botmux` | **原样复用** | 驱动只需把 `BOTMUX_TURN_ID` 传给 CLI 子进程（§4.4） |
-| 仓库 clone | `repo.py` | **原样复用** | GitHub PAT、clone 到 `/mnt/workspace/project` |
+| 工具 socket、`botmux` 命令 | `tools.py`、`bin/botmux` | **原样复用** | 驱动只需把 `BOTMUX_TURN_ID` 传给 CLI 子进程（§4.4） |
 | 一轮一个 trace、用量 CLIENT span | `turn_trace.py` | **原样复用** | 只要驱动的收尾事件带上统一格式的用量（§3.2） |
 | Registry MCP 代理 | `bin/mcp-proxy-lenient` | **原样复用** | 是个标准的 stdio MCP 服务器，任何支持 stdio MCP 的 CLI 都能用 |
 | 入口脚本、otelcol | `entrypoint.sh`、`otel-collector-config.yaml` | **基本复用** | CLI 的 metrics 名称和属性不同，`transform/insights` 里的规则和 EMF 维度可能要调整；CLI 不导出 OTLP metrics 时可以不启动 otelcol |
@@ -126,7 +125,7 @@ class MyCliDriver:
 
 ### 4.3 远程运行说明
 
-`REMOTE_DELIVERY_NOTE` 的内容和 CLI 无关，可以原样复用：最终回复自动送达、可以用哪些 `botmux` 子命令、`/mnt/workspace` 以外不持久、git 和 gh 有 GitHub 凭证（推新分支、`gh pr create` 开 PR）。
+`REMOTE_DELIVERY_NOTE` 的内容和 CLI 无关，可以原样复用：最终回复自动送达、可以用哪些 `botmux` 子命令、`/mnt/workspace` 以外不持久、装了哪些工具。
 
 注入方式要换成新 CLI 的机制。不要写进仓库里的 `AGENTS.md`：会把仓库弄脏，而且被提交时还会带进 PR。优先用配置级的指令，或者放在 CLI 用户级配置目录下（也在卷上）。
 
@@ -134,7 +133,7 @@ class MyCliDriver:
 
 - 远端无人值守，必须关闭所有交互式审批，否则这一轮会卡住，直到轮询超时。
 - CLI 子进程的环境变量：
-  - `BOTMUX_TURN_ID`：容器里的 `botmux` 命令和 git 凭证 helper 靠它找到这一轮；
+  - `BOTMUX_TURN_ID`：容器里的 `botmux` 命令靠它找到这一轮；
   - `PYTHONPATH=""`：不让 ADOT 自动插桩 CLI 运行的每个 Python 程序；
   - 如果 CLI 自己导出 OTLP，指向 `http://127.0.0.1:4318`，并清空服务继承下来的 OTLP 头。
 - Linux 用户：Instances 上容器里的 root 没有 capabilities，通过 AgentCore 加给 PID 1 的附加组写卷。CLI 以同一身份运行最简单；切换用户会写不了卷。
@@ -189,7 +188,7 @@ class MyCliDriver:
 
 - **镜像**：再加一组 `ContainerRepository` + `ContainerImageBuilder`，`dockerfile` 指向新的 Dockerfile（构建上下文仍是 `containers/`，`common/` 照常复制进镜像）。
 - **runtime**：新建一个 runtime，比如 `botmux_codex`：
-  - 环境变量换成新 CLI 的（默认模型等），`BOTMUX_GATEWAY_URL`、`BOTMUX_REGISTRY_ID`、`BOTMUX_GIT_CLONE_PROVIDER` 照搬；
+  - 环境变量换成新 CLI 的（默认模型等），`BOTMUX_GATEWAY_URL`、`BOTMUX_REGISTRY_ID` 照搬；
   - `filesystemConfigurations` 同样挂到 `/mnt/workspace`。
 - **capacity provider**：建议每种 CLI 用自己的 capacity provider，规格和空闲超时可以分开调，删除或替换也互不影响。共用一个 capacity provider 是否可行，需要确认。新的 ID 要加到回收 Lambda 的 `CAPACITY_PROVIDER_IDS` 里，provider 托管策略里的 `DeleteCapacityProviderSession` 资源也要包含它。
 - **执行角色**：可以共用。如果新 CLI 需要额外权限，比如别的模型或别的服务，按最小权限单独加。
@@ -205,7 +204,7 @@ class MyCliDriver:
 1. **阶段 0 验证**：在一个临时 runtime 里手工跑通无界面一轮、会话接续、Bedrock 调用、stdio MCP、以 Instances 上的身份写卷。先确认 §4 的 7 个问题，再写驱动。
 2. **驱动**：先只做 `run`（无插话、无中断），用录下的真实输出做快照测试。
 3. **镜像和 CDK**：新 Dockerfile、`app.py`、新 runtime，部署。
-4. **端到端**：`provider/test/e2e-agentcore.mjs` 直接可用：指向新的 runtime ARN，跑默认场景（两轮，第二轮记得第一轮）和 `tools`、`repo`、`git` 场景。`steer` 场景只在实现了插话之后再跑。
+4. **端到端**：`provider/test/e2e-agentcore.mjs` 直接可用：指向新的 runtime ARN，跑默认场景（两轮，第二轮记得第一轮）和 `tools` 场景。`steer` 场景只在实现了插话之后再跑。
 5. **可观测性**：确认一轮一个 trace，控制台的 Sessions 页有 token；再补 AGENT / TOOL span。
 6. **可选能力**：中断、插话、上下文占用，以及 §5.1 的功能声明。
 7. **飞书实测**：在测试群里过一遍 README 的使用方式和生命周期（空闲后恢复、`/close`、恢复会话）。

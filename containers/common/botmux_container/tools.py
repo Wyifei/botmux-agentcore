@@ -6,9 +6,6 @@ event log as an `outbound` or `session_tool` event; the provider turns it into
 the protocol's `outbound_message` / `session_tool`, botmux executes it with its
 normal routing and authorization, and the result comes back through the
 `tool_result` op, which resolves the shim's pending request.
-
-Some kinds never leave the container: `git_credential` (from the git
-credential helper) is answered by a local handler.
 """
 from __future__ import annotations
 
@@ -17,7 +14,7 @@ import json
 import logging
 import os
 import uuid
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, Callable, Optional
 
 log = logging.getLogger("botmux_container.tools")
 
@@ -27,12 +24,9 @@ RESULT_TIMEOUT_S = 180
 
 class ToolBridge:
     def __init__(self, active_turn: Callable[[str], Optional[Callable[[dict[str, Any]], None]]],
-                 socket_path: str = SOCKET_PATH,
-                 local: Optional[dict[str, Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]]] = None):
-        """`active_turn(turn_id)` returns the turn's emit function, or None.
-        `local` maps request kinds answered inside the container to handlers."""
+                 socket_path: str = SOCKET_PATH):
+        """`active_turn(turn_id)` returns the turn's emit function, or None."""
         self._active_turn = active_turn
-        self._local = local or {}
         self.socket_path = socket_path
         self._pending: dict[tuple[str, str], asyncio.Future] = {}
         self._server: Optional[asyncio.AbstractServer] = None
@@ -76,10 +70,7 @@ class ToolBridge:
             req = json.loads(line or b"{}")
             kind = req.get("kind")
             turn_id = req.get("turnId")
-            if kind in self._local and isinstance(turn_id, str) and isinstance(req.get("body"), dict):
-                reply = await self._local[kind](req["body"]) if self._active_turn(turn_id) else {
-                    "outcome": "rejected", "code": "no_active_turn", "message": f"turn {turn_id} is not running"}
-            elif kind not in ("outbound", "session_tool") or not isinstance(turn_id, str) or not isinstance(req.get("body"), dict):
+            if kind not in ("outbound", "session_tool") or not isinstance(turn_id, str) or not isinstance(req.get("body"), dict):
                 reply = {"outcome": "rejected", "code": "bad_request", "message": "kind, turnId and body are required"}
             else:
                 reply = await self.request(turn_id, kind, req["body"])

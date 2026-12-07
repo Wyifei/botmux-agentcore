@@ -46,9 +46,6 @@ export function loadConfig(env = process.env) {
     region: env.AWS_REGION || env.AWS_DEFAULT_REGION || '',
     pollIntervalMs: positiveInt(env.AGENTCORE_POLL_INTERVAL_MS, 1000),
     pollGiveUpMs: positiveInt(env.AGENTCORE_POLL_GIVE_UP_MS, 300_000),
-    // Cloned into /mnt/workspace/project on the session's first hello.
-    gitRepo: env.AGENTCORE_GIT_REPO || '',
-    gitBranch: env.AGENTCORE_GIT_BRANCH || '',
   };
 }
 
@@ -180,16 +177,6 @@ export class Runner {
     return this.target.capacityProviderId ? this.client.deleteSession(this.target) : this.client.stopSession(this.target);
   }
 
-  get repository() {
-    if (!this.config.gitRepo) return undefined;
-    return { url: this.config.gitRepo, ...(this.config.gitBranch ? { branch: this.config.gitBranch } : {}) };
-  }
-
-  logRepository(hello) {
-    const r = hello.repository;
-    if (r && !['none', 'present', 'cloned'].includes(r.status)) this.log(`repository ${r.status}: ${r.error ?? ''}`);
-  }
-
   /** Advance the compute generation when the container process changed. */
   observeBoot(bootId, { force = false } = {}) {
     const ps = this.state.providerState;
@@ -262,11 +249,7 @@ export class Runner {
       lastActivityAt: new Date().toISOString(), closedAt: null, deletedAt: null,
     });
     const target = { runtimeArn, qualifier, runtimeSessionId, runtimeUserId: runtimeSessionId };
-    const hello = await this.client.invoke(target, {
-      op: 'hello', botmuxSessionId: command.sessionId, expectExisting: false,
-      ...(this.repository ? { repository: this.repository } : {}),
-    });
-    this.logRepository(hello);
+    const hello = await this.client.invoke(target, { op: 'hello', botmuxSessionId: command.sessionId, expectExisting: false });
     if (hello.workspace === 'lost') {
       // The volume already belongs to a different botmux session.
       this.fail(command, 'workspace_conflict', `AgentCore session ${runtimeSessionId} belongs to another botmux session`);
@@ -312,17 +295,13 @@ export class Runner {
     });
     let hello;
     try {
-      hello = await this.client.invoke(this.target, {
-        op: 'hello', botmuxSessionId: ps.botmuxSessionId, expectExisting: true,
-        ...(this.repository ? { repository: this.repository } : {}),
-      });
+      hello = await this.client.invoke(this.target, { op: 'hello', botmuxSessionId: ps.botmuxSessionId, expectExisting: true });
     } catch (error) {
       if (error?.name !== 'ResourceNotFoundException') throw error;
       // The runtime (or its endpoint) no longer exists: nothing remote is left.
       await this.ledger.update(ps.runtimeSessionId, { status: 'deleted', deletedAt: new Date().toISOString(), deletedReason: 'runtime_gone' });
       return this.remoteGone(command, state, 'runtime_gone', rebuild, '远端运行环境已不存在（runtime 已删除）。');
     }
-    this.logRepository(hello);
     if (hello.workspace !== 'matched') {
       // A fresh empty volume was provisioned for a session we believed alive:
       // never adopt it as the old conversation, and release it right away.

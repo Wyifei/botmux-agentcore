@@ -73,17 +73,7 @@ const sessionId = `e2e-${randomUUID()}`;
 await request('hello', { sessionId, requiredCapabilities: ['start', 'resume', 'turn', 'cancel', 'detach', 'reattach', 'status'] }, e => e.type === 'hello');
 const ready = await request('start', { sessionId, cwd: '/tmp' }, e => e.type === 'ready', 300_000);
 console.log(`  state: gen=${ready.state.generation} ${ready.state.remoteSessionId}`);
-if (process.env.E2E_SCENARIO === 'repo') {
-  await turn('turn-1', 'Answer briefly, read-only (do not create branches, commits or PRs): '
-    + '1) Is /mnt/workspace/project a git checkout? Give `git remote get-url origin` and the top-level file list. '
-    + '2) Which skills do you have available? Is github-pr among them? '
-    + '3) Using `gh api repos/{owner}/{repo}/branches --jq ".[].name"`, list the branches of the origin repository.');
-} else if (process.env.E2E_SCENARIO === 'git') {
-  await turn('turn-1', 'Answer briefly. 1) Run `git clone https://github.com/Wyifei/2048-JAVA.git /mnt/workspace/extra/2048` '
-    + 'and report whether it succeeded and the top-level files. 2) In that clone, create a branch e2e-push-probe, '
-    + 'run `git push origin e2e-push-probe`, then `gh api repos/{owner}/{repo}/branches/e2e-push-probe --jq .name`, '
-    + 'then `git push origin --delete e2e-push-probe`; report the result of each. Do not print any token.');
-} else if (process.env.E2E_SCENARIO === 'keycheck') {
+if (process.env.E2E_SCENARIO === 'keycheck') {
   // Customer model backend: the turn works, and the agent only sees the placeholder key.
   const final = await turn('turn-1', 'Run `env | grep -i -E "api_key|anthropic|proxy_key|model_backend" | sort` and reply with its exact output, then one sentence.');
   if (!/botmux-model-proxy/.test(final.content)) throw new Error('placeholder key not visible to the agent');
@@ -106,9 +96,21 @@ if (process.env.E2E_SCENARIO === 'repo') {
   const screens = seen.filter(e => e.type === 'terminal_screen');
   console.log(`  screens: ${screens.length}, last:\n${screens.at(-1)?.snapshot.replace(/\x1b\[[0-9;]*m/g, '').split('\n').filter(Boolean).slice(-8).join('\n')}`);
   if (!/ZEBRA/i.test(final.content)) throw new Error('the typed-ahead instruction did not reach the turn');
+} else if (process.env.E2E_SCENARIO === 'persist') {
+  // The workspace and the conversation survive a stop: on microVM the VM is
+  // gone after StopRuntimeSession and only the session storage remains.
+  await turn('turn-1', "Write the word 'heron' into /mnt/workspace/project/persist.txt, then reply with one short sentence.");
+  await request('cancel', {}, e => e.type === 'status' && e.status === 'closed', 60_000);
+  await new Promise(r => setTimeout(r, 30_000));
+  // The latest state botmux would have persisted (it carries the CLI's thread id).
+  const latest = seen.filter(e => e.state).at(-1).state;
+  const resumed = await request('resume', { sessionId, cwd: '/tmp', state: latest, resumeMode: 'rebuild' }, e => e.type === 'ready', 300_000);
+  console.log(`  resumed: gen=${resumed.state.generation}`);
+  const second = await turn('turn-2', 'Run `cat /mnt/workspace/project/persist.txt`, and tell me which word you wrote in the previous turn. Answer with the file content and the word.');
+  if (!/heron/i.test(second.content)) throw new Error('workspace or conversation did not survive the stop');
 } else if (process.env.E2E_SCENARIO === 'tools') {
   await turn('turn-1', 'Run `botmux send "e2e progress from the shim"` and then `botmux history --limit 3`, and report any warnings they print. '
-    + 'Then call the registry search tool with the query "skill" and say how many records it found. List the exact names of your MCP tools that contain "registry" or "github".');
+    + 'Then call the registry search tool with the query "skill" and say how many records it found. List the exact names of your MCP tools that contain "registry".');
 } else {
   await turn('turn-1', "Create a file named e2e.txt containing the word 'flamingo', then reply with one short sentence.");
   const second = await turn('turn-2', 'Which word did you write into the file? Answer in one word.');

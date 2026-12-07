@@ -36,7 +36,5 @@ new BotmuxAgentCoreStack(app, ctx('stackName') ?? 'BotmuxAgentCore', {
     hostInstanceType: ctx('hostInstanceType') ?? 't4g.large',
     hostVolumeGiB: ctx('hostVolumeGiB') ?? 30,
     botmuxVersion: ctx('botmuxVersion') ?? '',
-    githubTokenProviderArn: ctx('githubTokenProviderArn'),
-    githubTokenSecretArn: ctx('githubTokenSecretArn'),
   },
 });

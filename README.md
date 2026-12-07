@@ -22,8 +22,7 @@
               AgentCore Runtime（Instances）：每个话题一台 EC2 + 一块 EBS 卷（/mnt/workspace）
                 └─ 容器：Claude Code（botmux_claude_code）或 Codex（botmux_codex）
                      ├─ 模型：Bedrock；或经容器内的代理接客户自己的后端
-                     ├─ AgentCore Gateway ─▶ Agent Registry MCP
-                     ├─ git 和 gh：GitHub 凭证（clone、push、开 PR），每次调用临时从 Identity 获取
+                     ├─ AgentCore Gateway ─▶ Agent Registry MCP（以后的飞书等 MCP 也挂在这里）
                      └─ botmux 命令：发进度和图片、查历史、定时任务（经 provider 回到 botmux）
 ```
 
@@ -31,19 +30,16 @@
 |---|---|
 | botmux 主机 | 一台 EC2，运行 botmux daemon 和 provider。没有公网 IP，不开入站端口，用 SSM Session Manager 登录 |
 | provider | botmux 的 `remote-runner` 后端。botmux 为每个会话启动一个 provider 进程，由它把对话转给 AgentCore |
-| AgentCore Runtime | 每种 CLI 一个 runtime：`botmux_claude_code` 和 `botmux_codex`，各有自己的 capacity provider。每个话题一个会话，即一台 EC2 实例和一块 EBS 卷，卷上保存代码、对话记录和技能 |
-| Gateway | 给 agent 提供 Registry 的 MCP 工具 |
+| AgentCore Runtime | 每种 CLI 一个 runtime：`botmux_claude_code` 和 `botmux_codex`，各有自己的 capacity provider。每个话题一个会话，即一台 EC2 实例和一块 EBS 卷，卷上保存文件、对话记录和技能 |
+| Gateway | 给 agent 提供 Registry 的 MCP 工具。以后接入飞书等其他 MCP，也是在 Gateway 上加目标，见[以后接入飞书和其他 MCP](#以后接入飞书和其他-mcp预留) |
 | Agent Registry | 存放审批过的技能。已审批的技能每轮自动装进 Claude Code 和 Codex；agent 也能通过 Gateway 上的 Registry 工具搜索和读取这些技能 |
 | 回收记录表 + 回收 Lambda | 记录每个会话的状态，会话关闭满 7 天后删除它的实例和卷 |
 
 ## 能做什么
 
 - **在飞书话题里和 Claude Code 对话**：每轮一张实时更新的卡片，显示进度、工具调用和结果、本轮和累计的 token 用量，以及上下文窗口用了多少。
-- **处理代码仓库**：
-  - 新话题可以自动 clone 指定的 GitHub 仓库；
-  - Claude 能运行 `git clone/fetch/pull/push`，用 `gh pr create` 开 PR；
-  - 示例技能 [`github-pr`](examples/skills/github-pr/SKILL.md) 教它怎么做这些。
-- **开发环境**：镜像里预装了 Node.js 24、JDK 8、Maven 3.9，以及 git、gh、ripgrep、jq、curl、wget、zip/unzip、xz、make、shellcheck、gpg、openssl、sudo（visudo）、logrotate。Gradle 8 默认不装，因为它要占约 130 MB，而用 Gradle 的项目一般自带 `./gradlew`；需要时把 `botmux:imageWithGradle` 设为 `true`。Maven 本地仓库（`/mnt/workspace/.m2`）和 Gradle 缓存（`/mnt/workspace/.gradle`）放在话题的卷上，实例重启后不用重新下载依赖。没有 C 编译器、数据库客户端和 Docker；需要的话可以加进 Dockerfile（见技术设计 §3.1），或者让 agent 装到 `/mnt/workspace/tools`，装在系统目录里的软件在实例重启后会丢失。
+- **不接 GitHub**：容器里没有 GitHub 或其他代码托管平台的凭证。要处理的文件可以作为附件发给 agent，或者让它从公开地址下载。
+- **开发环境**：镜像里预装了 Node.js 24、JDK 8、Maven 3.9，以及 git、ripgrep、jq、curl、wget、zip/unzip、xz、make、shellcheck、gpg、openssl、sudo（visudo）、logrotate。Gradle 8 默认不装，因为它要占约 130 MB，而用 Gradle 的项目一般自带 `./gradlew`；需要时把 `botmux:imageWithGradle` 设为 `true`。Maven 本地仓库（`/mnt/workspace/.m2`）和 Gradle 缓存（`/mnt/workspace/.gradle`）放在话题的卷上，实例重启后不用重新下载依赖。没有 C 编译器、数据库客户端和 Docker；需要的话可以加进 Dockerfile（见技术设计 §3.1），或者让 agent 装到 `/mnt/workspace/tools`，装在系统目录里的软件在实例重启后会丢失。
 - **Web 终端**：实时查看这一轮的画面；一轮进行中可以插话，也可以停止当前这一步。
 - **botmux 命令**：Claude 可以发进度消息和图片（最多 4 张）、@人、读群聊历史、管理定时任务，也可以发带图的最终回复。
 - **重启不丢结果**：botmux 或 provider 重启时，正在执行的那一轮会被接回来，结果照常回到话题里。
@@ -69,7 +65,7 @@
 | `/close` | 关闭会话：停掉正在执行的一轮和远端会话。卷保留 7 天，期间可以"恢复会话" |
 | 点"恢复会话" | 接上原来的对话和工作区。如果卷已经被回收，会提示你开新会话 |
 
-Claude 的工作目录是 `/mnt/workspace/project`。配置了 `AGENTCORE_GIT_REPO` 时，这个目录就是该仓库的 checkout。需要别的仓库时，让 Claude 把它 clone 到 `/mnt/workspace` 下，地址用 `https://github.com/...` 的形式。
+Claude 的工作目录是 `/mnt/workspace/project`。话题里的文件都要放在 `/mnt/workspace` 下，实例重启后才不会丢失。
 
 ### Web 终端
 
@@ -120,7 +116,6 @@ Claude 的工作目录是 `/mnt/workspace/project`。配置了 `AGENTCORE_GIT_RE
 
 | 要求 | 说明 |
 |---|---|
-| GitHub | 一份 fine-grained PAT：只勾选需要的仓库，Contents、Pull requests 读写（要处理 issue 再加 Issues 读写）。agent 能读到这个 token，见[GitHub 权限](#github-权限) |
 | 飞书 | 能创建企业自建应用的账号。`botmux setup` 会引导你创建应用并配置权限 |
 
 ### 部署用的本机工具
@@ -142,9 +137,7 @@ Claude 的工作目录是 `/mnt/workspace/project`。配置了 `AGENTCORE_GIT_RE
 - provider 代码由 `cdk deploy` 从本仓库自动发布到中转桶；
 - 主机首次启动时，user data 会自动装好 botmux、Node 和 provider。
 
-需要人工完成的只有：
-- 在 GitHub 上创建 PAT，运行部署向导时填入（部署第 1 步）；
-- 登录主机，运行 `botmux setup`，用飞书扫码创建应用（部署第 2 步）。
+需要人工完成的只有一件事：登录主机，运行 `botmux setup`，用飞书扫码创建应用（部署第 2 步）。
 
 ## 部署
 
@@ -160,9 +153,8 @@ python3 deploy.py
 
 向导会：
 1. 检查本机工具和 AWS 凭证；
-2. 填入 GitHub PAT：先在 GitHub 上创建好（权限见[前置条件](#其他账号)），运行时粘贴进来，输入时不显示。向导验证 token 后存进 AgentCore Identity；
-3. 逐项询问部署参数，直接回车即采用默认值，然后写入 `infra/cdk/cdk.json`。其中每种 CLI 都可以选模型来源：`bedrock`（选模型 ID）或 `own`（自有模型服务：填 URL、模型名和 key，key 存进 AgentCore Identity）；
-4. 安装依赖、首次部署时执行 bootstrap，然后部署。首次部署要创建 VPC、构建镜像、启动 botmux 主机，需要 20–40 分钟。
+2. 逐项询问部署参数，直接回车即采用默认值，然后写入 `infra/cdk/cdk.json`。其中每种 CLI 都可以选模型来源：`bedrock`（选模型 ID）或 `own`（自有模型服务：填 URL、模型名和 key，key 存进 AgentCore Identity）；
+3. 安装依赖、首次部署时执行 bootstrap，然后部署。首次部署要创建 VPC、构建镜像、启动 botmux 主机，需要 20–40 分钟。
 
 结束时会打印登录 botmux 主机的命令。`--dry-run` 只预览 `cdk.json` 的变化，不写入也不部署。参数含义、手工部署方法见[部署参考](#部署参考)。
 
@@ -200,8 +192,7 @@ botmux setup
 **第 2 步：把这个 bot 接到 AgentCore。**
 
 ```bash
-configure-bot.sh --agent claude|codex [--compute ec2|microvm] [--app-id cli_xxx] \
-                 [--git-repo owner/repo] [--git-branch main] [--no-restart]
+configure-bot.sh --agent claude|codex [--compute ec2|microvm] [--app-id cli_xxx] [--no-restart]
 ```
 
 | 参数 | 说明 |
@@ -209,7 +200,6 @@ configure-bot.sh --agent claude|codex [--compute ec2|microvm] [--app-id cli_xxx]
 | `--agent` | 必填。`claude` 接 Claude Code，`codex` 接 Codex |
 | `--compute` | `ec2`（默认）或 `microvm`，见[用 microVM 跑短任务](#用-microvm-跑短任务可选) |
 | `--app-id` | 要配置的 bot。不填时自动选 `cliId` 为 `remote-runner` 的 bot，或者唯一的 bot |
-| `--git-repo` / `--git-branch` | 新话题自动 clone 的仓库和分支 |
 | `--no-restart` | 只改配置，不重启 botmux |
 
 runtime ARN 等部署信息由脚本从 CloudFormation 栈读出，不用手工填。脚本可以重复运行。
@@ -276,10 +266,10 @@ Web 终端也一样：转发卡片链接里的端口，再把链接里的主机�
 ### 5. 发布技能（可选）
 
 ```bash
-.venv/bin/python infra/registry/publish_skill.py examples/skills/github-pr/SKILL.md
+.venv/bin/python infra/registry/publish_skill.py <技能目录>/SKILL.md
 ```
 
-Registry ID 默认从 `infra/cdk/outputs.json` 读取。同名技能已经存在时，脚本会原地更新并重新审批，不会产生重复记录。
+`SKILL.md` 开头要有 YAML frontmatter，至少包含 `name` 和 `description`。Registry ID 默认从 `infra/cdk/outputs.json` 读取。同名技能已经存在时，脚本会原地更新并重新审批，不会产生重复记录。
 
 ### 使用自己的模型后端（可选）
 
@@ -343,6 +333,16 @@ Registry ID 默认从 `infra/cdk/outputs.json` 读取。同名技能已经存在
 
 适合仓库小、任务短、对等待时间敏感的场景。大仓库、Java 项目（Maven 本地仓库很容易超过 1 GB）和需要长期保留工作区的话题，继续用 EC2。
 
+### 以后接入飞书和其他 MCP（预留）
+
+这一版没有接入任何业务 MCP，Gateway 上只有 Registry 一个目标。以后要让 agent 读写飞书文档、日历、任务，或者调用内部系统，做法是给 Gateway 再加一个目标，镜像和 provider 都不用改：
+
+- agent 通过已有的 `agentcore` MCP 服务器看到新目标的工具，工具名是 `<目标名>___<工具名>`；
+- 访问目标时的认证（OAuth、API key 或 IAM）由 Gateway 用 AgentCore Identity 里的凭证完成，凭证不进容器；
+- 每加一个目标，先确定它以谁的身份访问（应用身份还是员工本人）、能读写哪些数据。经 Gateway 只能用应用身份，所有员工共用这个应用的权限；按员工本人的飞书权限访问，要由 provider 另做设备码授权。
+
+步骤和注意事项见[技术设计 §3.8](docs/technical-design.md#38-gateway-和以后接入的-mcp)。
+
 ### 在本机运行 botmux（不用 botmux 主机）
 
 1. 把 `botmux:hostEnabled` 设为 `false` 后部署。
@@ -369,7 +369,6 @@ provider 会使用本机的默认 AWS 凭证。如果要用最小权限，可以
 | `botmux:retentionDays` | `/close` 后卷的保留天数 | `7` |
 | `botmux:staleDays` | 未关闭的会话多少天没消息后告警 | `14` |
 | `botmux:logRetentionDays` | 日志保留天数 | `30` |
-| `botmux:githubTokenProviderArn` / `botmux:githubTokenSecretArn` | git 和 gh 用的 GitHub PAT | |
 | `botmux:codexEnabled` | 是否部署 Codex 的 runtime | `true` |
 | `botmux:codexModel` / `botmux:codexModelRegion` | Codex 的默认模型和调用区域 | `openai.gpt-6.1-sol` / `us-east-1` |
 | `botmux:imageWithGradle` | 镜像里是否预装 Gradle 8（约 130 MB） | `false` |
@@ -384,28 +383,15 @@ provider 会使用本机的默认 AWS 凭证。如果要用最小权限，可以
 
 ### 手工部署
 
-不用向导时，按下面三步操作。
+不用向导时，按下面两步操作。
 
-**1. 在 AgentCore Identity 里创建 GitHub PAT。**
+**1. 修改 `cdk.json`。**
 
-在自己的终端里执行。用 `read -s` 输入 token，它不会出现在命令历史里：
-
-```bash
-read -s GH_PAT && aws bedrock-agentcore-control create-api-key-credential-provider \
-  --name botmux-github-token --api-key "$GH_PAT" --region ap-northeast-1 && unset GH_PAT
-```
-
-把返回结果里的 `credentialProviderArn` 和 `apiKeySecretArn` 填进下一步的 `cdk.json`。以后要换 token，把命令里的 `create-` 换成 `update-` 即可，不用重新部署。
-
-**2. 修改 `cdk.json`。**
-
-仓库里的 `cdk.json` 填的是示例账号的值，至少要改这几项：
-- `botmux:account`；
-- GitHub PAT 的两个 ARN（`githubTokenProviderArn`、`githubTokenSecretArn`），换成第 1 步返回的值。
+仓库里的 `cdk.json` 填的是示例账号的值，至少要把 `botmux:account` 改成你的账号。
 
 `cdk.context.json` 里是 CDK 查询结果的缓存，比如可用区和 botmux 主机的 AMI。缓存按账号和区域分开记录，首次部署时会自动加上你账号的条目，不用手工改，但要把它提交进版本库（见部署第 3 步）。
 
-**3. 部署。**
+**2. 部署。**
 
 ```bash
 (cd provider && npm ci) && (cd reaper && npm ci) && (cd infra/cdk && npm ci)
@@ -425,17 +411,6 @@ npx cdk deploy BotmuxAgentCore --outputs-file outputs.json
 | `HostTransferBucketName` | 往主机上传文件用的 S3 桶 |
 | `RuntimeArn`、`CapacityProviderId`、`LedgerTable` | bot 配置里的环境变量。主机上的配置片段已经填好了这三个值 |
 | `GatewayUrl`、`RegistryId`、`ProviderRoleArn` | 排查问题和发布技能时用 |
-
-### 更换 GitHub token
-
-token 过期前，在 GitHub 上创建新 token，然后重新运行 `python3 deploy.py`，在"沿用现有 token"处选 `n` 并粘贴新 token，不用重新部署。
-
-### GitHub 权限
-
-git 和 gh 每次调用时，经容器服务用这一轮的 workload access token 从 Identity 临时取 token，不写盘，也不放进环境变量。但 agent 自己运行的命令（比如 `git credential fill`）也能拿到这个 token，所以它能做的事就是这个 PAT 允许的事。建议：
-- PAT 只勾选 agent 要处理的仓库，权限只给 Contents 和 Pull requests（要处理 issue 再加 Issues）；
-- 这些仓库的默认分支开启分支保护（必须经 PR 合并、需要审批），这样 agent 只能推送自己的分支、开 PR；
-- 技能和系统提示要求 agent 不推默认分支、不 force-push、不合并 PR，但这只是约定，真正的限制靠上面两条。
 
 ## bot 配置参考
 
@@ -463,8 +438,6 @@ AgentCore bot 在 `~/.botmux/bots.json` 里的关键字段如下。在 botmux �
 | `AGENTCORE_CAPACITY_PROVIDER_ID` | 是 | 部署输出 `CapacityProviderId` |
 | `AGENTCORE_LEDGER_TABLE` | 是 | 部署输出 `LedgerTable` |
 | `AWS_REGION` | 是 | 部署所在的区域 |
-| `AGENTCORE_GIT_REPO` | 否 | 新话题自动 clone 的仓库，写成 `owner/name` 或 `https://github.com/owner/name` |
-| `AGENTCORE_GIT_BRANCH` | 否 | clone 的分支 |
 | `AGENTCORE_POLL_INTERVAL_MS` | 否 | 轮询间隔，默认 1 秒 |
 | `AGENTCORE_POLL_GIVE_UP_MS` | 否 | 轮询连续失败多久后放弃这一轮，默认 5 分钟 |
 | `AWS_PROFILE` | 否 | 只在本机运行时使用，见上文 |
@@ -509,8 +482,6 @@ E2E_SCENARIO=steer E2E_FULL=1 node test/e2e-agentcore.mjs
 | 不设 | 两轮对话，第二轮记得第一轮的内容；上报了上下文占用 |
 | `steer` | 一轮进行中从终端插话，插话的要求出现在回复里 |
 | `tools` | 容器内的 `botmux send` / `history`，以及 Registry 的 MCP 工具 |
-| `repo` | 需要设置 `AGENTCORE_GIT_REPO`：仓库已 clone、技能已安装、`gh` 能读仓库 |
-| `git` | `git clone` 成功；推送一个测试分支，用 `gh` 查到它，再删除（会真的写 GitHub 仓库） |
 | `java` | 新建一个 Java 8 的 Maven 项目（带 JUnit 测试），`mvn test` 通过 |
 | `keycheck` | 配置了自己的模型后端时：这一轮能正常完成，agent 运行的命令只能看到占位 key `botmux-model-proxy` |
 

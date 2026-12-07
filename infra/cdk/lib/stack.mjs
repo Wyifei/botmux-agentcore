@@ -253,7 +253,9 @@ export class BotmuxAgentCoreStack extends Stack {
     // ── tools: Registry + Gateway (Registry MCP) ─────────────────────────
     // One IAM-authorized Gateway is the only MCP server the agent talks to.
     //   registry → this account's AWS Agent Registry (approved skills / MCPs).
-    // GitHub needs no MCP: git and gh use the GitHub token (see GitToken below).
+    // More MCP servers (Feishu, internal systems) become further targets of
+    // this Gateway; agents see them without image changes. How to add one:
+    // docs/technical-design.md §3.8.
     const registry = new agentregistry.CfnRegistry(this, 'Registry', {
       name: names.registry,
       description: 'Skills and MCP servers approved for botmux coding agents',
@@ -303,27 +305,11 @@ export class BotmuxAgentCoreStack extends Stack {
     executionRole.addToPolicy(new iam.PolicyStatement({
       sid: 'InvokeGateway', actions: ['bedrock-agentcore:InvokeGateway'], resources: [gateway.attrGatewayArn],
     }));
-    executionRole.addToPolicy(new iam.PolicyStatement({
-      // The GitHub PAT for git and gh (initial clone, the git credential
-      // helper, the gh wrapper), fetched with the workload access token the
-      // runtime mints per invocation (provider passes runtimeUserId). The CLI
-      // can read whatever git gets: scope the PAT to the repositories and
-      // permissions the agents need, and protect the default branches.
-      sid: 'GitToken',
-      actions: ['bedrock-agentcore:GetResourceApiKey'],
-      resources: [
-        `arn:aws:bedrock-agentcore:${this.region}:${this.account}:token-vault/default`,
-        `arn:aws:bedrock-agentcore:${this.region}:${this.account}:workload-identity-directory/default`,
-        `arn:aws:bedrock-agentcore:${this.region}:${this.account}:workload-identity-directory/default/workload-identity/*`,
-        config.githubTokenProviderArn,
-      ],
-    }));
-    executionRole.addToPolicy(new iam.PolicyStatement({
-      sid: 'GitTokenSecret', actions: ['secretsmanager:GetSecretValue'], resources: [config.githubTokenSecretArn],
-    }));
     // Optional: a customer's own model backend per agent (url + API key in
-    // AgentCore Identity). Only the container service fetches the key; the
-    // CLI reaches the backend through the in-container proxy.
+    // AgentCore Identity). Only the container service fetches the key, with
+    // the workload access token the runtime mints per invocation (the provider
+    // passes runtimeUserId); the CLI reaches the backend through the
+    // in-container proxy.
     const backends = [config.claudeModelBackend, config.codexEnabled ? config.codexModelBackend : null].filter(Boolean);
     if (backends.length) {
       executionRole.addToPolicy(new iam.PolicyStatement({
@@ -353,7 +339,6 @@ export class BotmuxAgentCoreStack extends Stack {
         UNIFIED_TRACES_DESTINATION_ENABLED: 'true',
         BOTMUX_GATEWAY_URL: gateway.attrGatewayUrl,
         BOTMUX_REGISTRY_ID: registry.attrRegistryId,
-        BOTMUX_GIT_TOKEN_PROVIDER: config.githubTokenProviderArn.split('/').pop(),
       },
     };
     // The construct ids are those of the first deployments: they are the
@@ -459,7 +444,7 @@ export class BotmuxAgentCoreStack extends Stack {
         new iam.PolicyStatement({
           // InvokeAgentRuntime authorizes against the endpoint sub-resource.
           // ...ForUser: the provider passes runtimeUserId so the runtime mints a
-          // workload access token (needed for the Identity clone token).
+          // workload access token (the container reads Identity with it).
           actions: ['bedrock-agentcore:InvokeAgentRuntime', 'bedrock-agentcore:InvokeAgentRuntimeForUser', 'bedrock-agentcore:StopRuntimeSession'],
           resources: runtimes.flatMap(r => [r.attrAgentRuntimeArn, `${r.attrAgentRuntimeArn}/runtime-endpoint/*`]),
         }),

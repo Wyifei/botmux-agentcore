@@ -470,7 +470,7 @@ test('turn content attachments are uploaded with start_turn and their paths rewr
   assert.match(start.prompt, /path="\/mnt\/workspace\/\.botmux\/attachments\/om_9\/01-a\.png"/);
 });
 
-test('hello carries the configured repository and every invoke carries runtimeUserId', async () => {
+test('every invoke carries runtimeUserId', async () => {
   const fake = new FakeAgentCore();
   const seen = [];
   const original = fake.invoke.bind(fake);
@@ -478,12 +478,11 @@ test('hello carries the configured repository and every invoke carries runtimeUs
   const events = [];
   const runner = new Runner({
     client: fake, ledger: new Ledger(mkdtempSync(join(tmpdir(), 'l-'))), sleep: async () => {},
-    config: { ...CONFIG, gitRepo: 'acme/app', gitBranch: 'main' }, emit: e => events.push(e),
+    config: CONFIG, emit: e => events.push(e),
   });
   await runner.handle({ protocol: PROTOCOL, version: VERSION, requestId: 'r1', type: 'start', sessionId: 's1', cwd: '/' });
   await runner.handle({ protocol: PROTOCOL, version: VERSION, requestId: 'r2', type: 'turn', turnId: 't1', content: 'hi' });
   while (runner.activeTurn) await runner.activeTurn.done;
-  assert.deepEqual(seen[0].payload.repository, { url: 'acme/app', branch: 'main' });
   assert.ok(seen.every(c => c.target.runtimeUserId === runtimeSessionIdFor('s1')));
 });
 

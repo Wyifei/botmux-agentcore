@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Interactive first-time setup and deploy (README "部署" steps 1-3).
+"""Interactive first-time setup and deploy (README "部署" step 1).
 
-  1. The GitHub PAT in AgentCore Identity (created, updated or reused)
-  2. infra/cdk/cdk.json context (every prompt has a default)
-  3. npm ci, cdk bootstrap (if needed) and cdk deploy
+  1. infra/cdk/cdk.json context (every prompt has a default); an own model
+     backend's key goes into AgentCore Identity
+  2. npm ci, cdk bootstrap (if needed) and cdk deploy
 
     python3 deploy.py            ask for everything, defaults in [brackets]
-    python3 deploy.py --yes      take every default; still asks for a missing PAT
+    python3 deploy.py --yes      take every default
     python3 deploy.py --dry-run  show the cdk.json changes, write and deploy nothing
 
 Standard library only. Needs Python >= 3.9, Node.js >= 20 (for CDK) and
-AWS CLI v2 with credentials for the target account. Tokens are read without
+AWS CLI v2 with credentials for the target account. Keys are read without
 echo and handed to the AWS CLI through a private temporary file, never on the
 command line or in the shell history.
 """
@@ -25,21 +25,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 CDK_DIR = ROOT / "infra" / "cdk"
 CDK_JSON = CDK_DIR / "cdk.json"
-# Identity provider for the GitHub PAT that git and gh use in the container.
-# A stack deployed before keeps its provider (whatever it is named).
-GITHUB_TOKEN_PROVIDER = "botmux-github-token"
-GITHUB_TOKEN_USE = ("给容器里的 git（clone、fetch、push）和 gh（开 PR）；fine-grained，只勾选需要的仓库："
-                    "Contents、Pull requests 读写（要处理 issue 再加 Issues 读写）")
-# cdk.json keys of the removed GitHub MCP target and its read-write PAT.
+# cdk.json keys of the removed GitHub integration (MCP target and PATs).
 LEGACY_KEYS = ["githubPatProviderArn", "githubPatSecretArn", "githubReadOnlyProviderArn",
-               "githubReadOnlySecretArn", "githubTargetEnabled"]
+               "githubReadOnlySecretArn", "githubTargetEnabled", "githubTokenProviderArn", "githubTokenSecretArn"]
 # Changing these on a deployed stack replaces the capacity providers or the
 # runtimes, which deletes every topic's instance and volume.
 DESTRUCTIVE = ["namePrefix", "instanceTypes", "workspaceGiB", "instanceIdleSeconds"]
@@ -135,34 +128,6 @@ def aws(cmd: list[str], region: str | None = None):
     return True, json.loads(result.stdout) if result.stdout.strip() else {}
 
 
-def github_login(token: str) -> str | None:
-    """The token's GitHub user, or None if GitHub rejects it."""
-    request = urllib.request.Request("https://api.github.com/user", headers={
-        "Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "User-Agent": "botmux-deploy"})
-    try:
-        with urllib.request.urlopen(request, timeout=15) as response:
-            return json.load(response).get("login") or "?"
-    except urllib.error.HTTPError as e:
-        if e.code in (401, 403):
-            return None
-        die(f"验证 token 时 GitHub 返回 HTTP {e.code}")
-    except urllib.error.URLError as e:
-        die(f"连不上 api.github.com：{e.reason}")
-
-
-def read_token(name: str) -> str:
-    """Read a token the user created on GitHub, and check it before storing it."""
-    while True:
-        token = ask_secret("    粘贴你在 GitHub 上创建好的 token")
-        if not token:
-            die(f"{name} 必须提供")
-        login = github_login(token)
-        if login:
-            say(f"    token 有效（GitHub 用户 {login}）")
-            return token
-        say("    ✗ GitHub 拒绝了这个 token，请检查后重新粘贴")
-
-
 # Per CLI: the API shape its own backend must speak, the path the CLI appends
 # to the URL, and the default credential header (see stack.mjs BACKEND_KINDS).
 BACKENDS = {
@@ -242,7 +207,7 @@ def put_api_key(name: str, api_key: str, region: str, verb: str) -> dict:
 # ── main ────────────────────────────────────────────────────────────────
 def main() -> None:
     parser = argparse.ArgumentParser(description="botmux × AgentCore 部署向导")
-    parser.add_argument("--yes", action="store_true", help="全部采用默认值（缺少 PAT 时仍会询问）")
+    parser.add_argument("--yes", action="store_true", help="全部采用默认值")
     parser.add_argument("--dry-run", action="store_true", help="只显示 cdk.json 的变化，不写入、不部署")
     args.__dict__.update(vars(parser.parse_args()))
     say("botmux × AgentCore 部署向导：方括号里是默认值，直接回车即采用。")
@@ -279,22 +244,7 @@ def main() -> None:
     stack_exists, _ = aws(["cloudformation", "describe-stacks", "--stack-name", stack_name], region)
     say(f"  栈 {stack_name} 已存在：这次是更新部署" if stack_exists else f"  栈 {stack_name} 不存在：这次是首次部署")
 
-    step("2. GitHub PAT（存进 AgentCore Identity）")
-    say("  先在 GitHub 上创建好一份 fine-grained PAT（Settings → Developer settings → Personal access tokens），再填入。")
-    # githubReadOnlyProviderArn: the key before the GitHub MCP target was removed.
-    previous = old.get("githubTokenProviderArn") or old.get("githubReadOnlyProviderArn") or ""
-    name = previous.split("/")[-1] or GITHUB_TOKEN_PROVIDER
-    say(f"  {name}：{GITHUB_TOKEN_USE}")
-    found, data = aws(["bedrock-agentcore-control", "get-api-key-credential-provider", "--name", name], region)
-    if found and not ask_bool("    Identity 里已有，沿用现有 token？选 n 则换一个新 token", True):
-        data = put_api_key(name, read_token(name), region, "update")
-        say("    已更新 Identity 里的 token")
-    elif not found:
-        data = put_api_key(name, read_token(name), region, "create")
-        say("    已在 Identity 里创建")
-    github_token = {"providerArn": data["credentialProviderArn"], "secretArn": data["apiKeySecretArn"]["secretArn"]}
-
-    step("3. 部署参数")
+    step("2. 部署参数")
     config: dict = {}
     config["namePrefix"] = ask("资源名前缀（1–6 个小写字母或数字；部署后不要再改）", old.get("namePrefix", "botmux"),
                                check=lambda v: None if re.fullmatch(r"[a-z][a-z0-9]{0,5}", v) else "1–6 个小写字母或数字，字母开头")
@@ -329,8 +279,6 @@ def main() -> None:
     context.update({
         "botmux:account": account,
         "botmux:region": region,
-        "botmux:githubTokenProviderArn": github_token["providerArn"],
-        "botmux:githubTokenSecretArn": github_token["secretArn"],
         **{f"botmux:{k}": v for k, v in config.items()},
     })
     if stack_name != "BotmuxAgentCore" or "stackName" in old:
@@ -344,7 +292,7 @@ def main() -> None:
             if args.yes or read_line("   确认继续请输入 DELETE-VOLUMES：").strip() != "DELETE-VOLUMES":
                 die("已取消，cdk.json 没有修改")
 
-    step("4. 写入 infra/cdk/cdk.json")
+    step("3. 写入 infra/cdk/cdk.json")
     changed = [k for k in context if context[k] != cdk_json["context"].get(k)]
     if args.dry_run:
         for k in changed:
@@ -358,18 +306,18 @@ def main() -> None:
     else:
         say("  没有变化")
 
-    step("5. 安装依赖")
+    step("4. 安装依赖")
     for sub in ("provider", "reaper", "infra/cdk"):
         say(f"  npm ci（{sub}）")
         run(["npm", "ci", "--no-audit", "--no-fund", "--loglevel=error"], cwd=ROOT / sub)
 
-    step("6. CDK bootstrap")
+    step("5. CDK bootstrap")
     if aws(["cloudformation", "describe-stacks", "--stack-name", "CDKToolkit"], region)[0]:
         say(f"  {account}/{region} 已经 bootstrap 过，跳过")
     else:
         run(["npx", "cdk", "bootstrap", f"aws://{account}/{region}"], cwd=CDK_DIR)
 
-    step("7. 部署")
+    step("6. 部署")
     say("  更新部署：CDK 会先列出权限变更，需要你确认。" if stack_exists
         else "  首次部署要创建 VPC、在 CodeBuild 里构建镜像、启动 botmux 主机，通常需要 20–40 分钟。")
     if not args.yes and not ask_bool(f"开始部署 {stack_name}", True):
@@ -378,7 +326,7 @@ def main() -> None:
 
     outputs = json.loads((CDK_DIR / "outputs.json").read_text(encoding="utf-8")).get(stack_name, {})
     step("完成")
-    say("  部署输出已写入 infra/cdk/outputs.json。下一步（README 部署第 4 步）：")
+    say("  部署输出已写入 infra/cdk/outputs.json。下一步（README 部署第 2 步）：")
     if outputs.get("BotmuxHostConnect"):
         say(f"  1. 登录 botmux 主机：{outputs['BotmuxHostConnect']}")
         say("  2. sudo su - ec2-user，运行 botmux setup，用飞书扫码创建应用")
