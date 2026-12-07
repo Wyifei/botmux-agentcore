@@ -271,7 +271,7 @@ def main() -> None:
         if config["hostEnabled"]:
             config["hostInstanceType"] = ask("botmux 主机规格", old.get("hostInstanceType", "t4g.large"))
             config["hostVolumeGiB"] = ask_int("botmux 主机根卷（GiB）", old.get("hostVolumeGiB", 30), 8, 1024)
-            config["botmuxVersion"] = ask("botmux 版本（留空为最新版）", old.get("botmuxVersion", ""))
+            config["botmuxVersion"] = ask("botmux 版本（release tag 如 v3.56.0，或 latest；留空为测试过的 v3.56.0）", old.get("botmuxVersion", ""))
 
     context = dict(cdk_json["context"])
     for gone in LEGACY_KEYS:

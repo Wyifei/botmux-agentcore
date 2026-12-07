@@ -376,7 +376,7 @@ provider 会使用本机的默认 AWS 凭证。如果要用最小权限，可以
 | `botmux:claudeModelBackend` / `botmux:codexModelBackend` | 客户自己的模型后端，`null` 表示用 Bedrock。见[使用自己的模型后端](#使用自己的模型后端可选) | `null` |
 | `botmux:hostEnabled` | 是否创建 botmux 主机 | `true` |
 | `botmux:hostInstanceType` / `botmux:hostVolumeGiB` | botmux 主机的规格和根卷大小 | `t4g.large` / `30` |
-| `botmux:botmuxVersion` | 主机上安装的 botmux 版本，留空表示最新版 | `""` |
+| `botmux:botmuxVersion` | 主机上安装的 botmux 版本（release tag，如 `v3.56.0`，或 `latest`）。留空时装本项目测试过的 `v3.56.0`（写在 `host/bootstrap.sh`）。botmux 几乎每天发版，新版本常常改 remote-runner 协议和给模型的提示，换版本前要先测 | `""` |
 
 - **同一个账号和区域里部署第二套**：换一个 `botmux:namePrefix`，并用 `-c botmux:stackName=<另一个栈名>` 指定另一个栈名（默认是 `BotmuxAgentCore`），例如 `npx cdk deploy -c botmux:namePrefix=team2 -c botmux:stackName=BotmuxAgentCoreTeam2`。`namePrefix` 保持 `botmux` 时，所有资源名都和之前完全一样。
 - ⚠️ **`instanceTypes`、`workspaceGiB`、`instanceIdleSeconds` 只能在创建时设置。** 修改其中任何一个都会替换 capacity provider，并**删除所有话题的实例和卷**。
@@ -464,11 +464,19 @@ AgentCore bot 在 `~/.botmux/bots.json` 里的关键字段如下。在 botmux �
 
 ```bash
 (cd containers && ../.venv/bin/python -m pytest -q tests)
-(cd provider && npm test)          # 用 botmux 自带的协议解析器逐行校验输出
+(cd provider && npm test)          # 用 botmux 自带的协议解析器逐行校验输出，见下
 (cd reaper && npm test)
 ```
 
-端到端测试会真正开一台 EC2，会产生费用。它像 botmux 一样驱动 provider，需要把 botmux 源码放在同级目录 `../botmux`，或者用 `BOTMUX_SRC` 指定位置：
+provider 的测试和端到端测试都要用 botmux 源码里的协议解析器，默认在同级目录 `../botmux`，也可以用 `BOTMUX_SRC` 指定。源码版本要和主机上的 botmux 一致（默认 `v3.56.0`），较新的 main 分支源码没法直接被 Node 加载：
+
+```bash
+mkdir -p /tmp/botmux-v3.56.0 && curl -fsSL https://codeload.github.com/deepcoldy/botmux/tar.gz/refs/tags/v3.56.0 \
+  | tar -xz -C /tmp/botmux-v3.56.0
+export BOTMUX_SRC=/tmp/botmux-v3.56.0/botmux-3.56.0/src
+```
+
+端到端测试会真正开一台 EC2，会产生费用。它像 botmux 一样驱动 provider：
 
 ```bash
 cd provider

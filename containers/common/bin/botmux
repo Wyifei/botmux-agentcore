@@ -5,7 +5,14 @@ Requests travel to botmux through the remote-runner protocol; botmux applies
 its normal routing, mention rules and authorization. Destinations (chat,
 topic, bot) are never chosen here: they are always the current turn's.
 
-    botmux send [TEXT] [--images a.png ...] [--mention requester | --mention <id> ...] [--final]
+    botmux send [TEXT | --content-file F] [--images a.png ...]
+                [--mention <id>[:name] ... | --mention-back | --no-mention]
+                [--response-kind progress|auxiliary|final | --final]
+
+The send options are those of the botmux CLI that botmux's own prompt asks for.
+The protocol carries text and images only: files, videos, voice and cards are
+refused with a message saying so, and presentation-only options (--image-mode,
+--layout) have no effect.
     botmux history [--limit N] [--scope session|thread|chat|ambient] [--with-card-json]
     botmux quoted <om_id> [--raw]
     botmux bots list
@@ -75,19 +82,37 @@ def image_payload(paths):
     return images
 
 
-def cmd_send(args):
-    text = args.text if args.text is not None else sys.stdin.read()
+def send_text(args):
+    """The message text, by the botmux CLI's precedence: --content-file, then TEXT, then stdin."""
+    if args.content_file:
+        try:
+            return Path(args.content_file).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as e:
+            die(f"--content-file: {e}")
+    return args.text if args.text is not None else sys.stdin.read()
+
+
+def cmd_send(args, unknown):
+    if unknown:
+        options = sorted({u.split("=", 1)[0] for u in unknown if u.startswith("-")}) or unknown
+        die(f"{', '.join(options)}: not available in a remote turn. botmux send here sends text and up to "
+            f"{MAX_IMAGES} images (--images); files, videos, voice and cards cannot be sent.")
+    if sum([bool(args.mention), args.mention_back, args.no_mention]) > 1:
+        die("choose one of --mention, --mention-back and --no-mention")
+    for option in ("image_mode", "layout"):
+        if getattr(args, option):
+            print(f"botmux: --{option.replace('_', '-')} has no effect in a remote turn", file=sys.stderr)
+    text = send_text(args)
     if not text.strip() and not args.images:
         die("nothing to send")
     if len(text.encode()) > MAX_CONTENT_BYTES:
         die("message exceeds 32 KiB")
     kind = "final" if args.final else args.response_kind
     body = {"content": text, "responseKind": kind, "mention": "none"}
-    if args.mention:
-        if args.mention == ["requester"]:
-            body["mention"] = "requester"
-        else:
-            body["mention"], body["mentions"] = "explicit", args.mention
+    if args.mention_back or args.mention == ["requester"]:
+        body["mention"] = "requester"
+    elif args.mention:
+        body["mention"], body["mentions"] = "explicit", args.mention
     if args.images:
         body["images"] = image_payload([p for group in args.images for p in group.split(",") if p])
     result = call("outbound", {"message": body})
@@ -127,11 +152,16 @@ def main(argv=None):
 
     send = sub.add_parser("send", help="send a message to the current topic")
     send.add_argument("text", nargs="?")
+    send.add_argument("--content-file", help="read the message text from this UTF-8 file")
     send.add_argument("--images", action="append", default=[], help="image path(s); repeat or comma-separate")
-    send.add_argument("--mention", action="append", help="'requester', or a user id/email to @mention (repeatable)")
-    send.add_argument("--response-kind", choices=["progress", "auxiliary"], default="progress")
+    send.add_argument("--mention", action="append", help="<open_id>[:name] to @mention (repeatable), or 'requester'")
+    send.add_argument("--mention-back", action="store_true", help="@mention the sender of this turn's message")
+    send.add_argument("--no-mention", action="store_true", help="@mention nobody (the default)")
+    send.add_argument("--response-kind", choices=["progress", "auxiliary", "final"], default="progress")
     send.add_argument("--final", action="store_true",
-                      help="this message IS the turn's final answer (once per turn; use when it needs images)")
+                      help="same as --response-kind final: this message IS the turn's final answer (once per turn)")
+    send.add_argument("--image-mode", help=argparse.SUPPRESS)
+    send.add_argument("--layout", help=argparse.SUPPRESS)
 
     history_cmd = sub.add_parser("history", help="read recent messages")
     history_cmd.add_argument("--limit", type=int)
@@ -166,9 +196,13 @@ def main(argv=None):
     schedule_cmd.add_argument("--clear-calendar", action="store_true")
     schedule_cmd.add_argument("--calendar-day-type", choices=["workday", "restday"])
 
-    args = parser.parse_args(argv)
+    # send explains which botmux CLI options a remote turn cannot use; the
+    # other commands reject unknown options as usual.
+    args, unknown = parser.parse_known_args(argv)
     if args.cmd == "send":
-        return cmd_send(args)
+        return cmd_send(args, unknown)
+    if unknown:
+        parser.error(f"unrecognized arguments: {' '.join(unknown)}")
     if args.cmd == "history":
         req = {"tool": "history"}
         if args.limit is not None:

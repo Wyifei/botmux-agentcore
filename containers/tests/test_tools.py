@@ -39,8 +39,11 @@ def with_bridge(scenario):
 
 
 def answer(bridge, events, result, kind):
+    seen = len(events)
+
     async def responder():
-        while not events:
+        # Answer the next request, not one answered before.
+        while len(events) == seen:
             await asyncio.sleep(0.01)
         assert events[-1]["type"] == kind
         bridge.resolve("om_1", events[-1]["operationId"], result)
@@ -63,6 +66,45 @@ def test_send_with_image_round_trip(tmp_path):
     assert msg["content"] == "进度 50%" and msg["responseKind"] == "progress" and msg["mention"] == "requester"
     assert msg["images"][0]["name"] == "1-Chart_1.png"
     assert base64.b64decode(msg["images"][0]["dataBase64"]) == b"\x89PNG data"
+
+
+def test_send_accepts_the_botmux_cli_options_from_botmux_prompt(tmp_path):
+    body = tmp_path / "reply.md"
+    body.write_text("第一行\n第二行\n", encoding="utf-8")
+
+    async def scenario(bridge, sock, events):
+        sent = []
+        for args in (["--mention-back", "--response-kind", "final", "--content-file", str(body)],
+                     ["进度", "--no-mention", "--layout", "progress"],
+                     ["看这里", "--mention", "ou_abc:张三", "--response-kind", "auxiliary"]):
+            task = answer(bridge, events, {"outcome": "delivered", "messageId": f"om_{len(sent)}"}, "outbound")
+            code, _, err = await run_shim(sock, "send", *args)
+            await task
+            sent.append((code, err, events[-1]["message"]))
+        return sent
+
+    final, progress, aux = with_bridge(scenario)
+    assert final[0] == 0 and final[2] == {"content": "第一行\n第二行\n", "responseKind": "final", "mention": "requester"}
+    assert progress[0] == 0 and progress[2]["mention"] == "none" and progress[2]["responseKind"] == "progress"
+    assert "--layout has no effect" in progress[1]
+    assert aux[2]["mention"] == "explicit" and aux[2]["mentions"] == ["ou_abc:张三"] and aux[2]["responseKind"] == "auxiliary"
+
+
+def test_send_refuses_what_the_protocol_cannot_carry(tmp_path):
+    doc = tmp_path / "report.pdf"
+    doc.write_bytes(b"%PDF")
+
+    async def scenario(bridge, sock, events):
+        files = await run_shim(sock, "send", "报告", "--files", str(doc), "--no-mention")
+        both = await run_shim(sock, "send", "hi", "--mention-back", "--no-mention")
+        other = await run_shim(sock, "history", "--files", "x")
+        return files, both, other, events
+
+    files, both, other, events = with_bridge(scenario)
+    assert files[0] != 0 and "--files" in files[2] and "cannot be sent" in files[2]
+    assert both[0] != 0 and "choose one of" in both[2]
+    assert other[0] != 0 and "unrecognized arguments" in other[2]
+    assert events == [], "nothing reaches botmux when the command is refused"
 
 
 def test_history_prints_stdout_and_exit_code():

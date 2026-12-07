@@ -275,7 +275,7 @@ loop:
 
 服务在 `/tmp/botmux-tool.sock`（权限 `600`）上监听，一个连接一个 JSON 请求、一个 JSON 应答（`common/botmux_container/tools.py`）。
 
-- **`botmux` 命令**（`common/bin/botmux`）：`send`（文字、最多 4 张图片合计 2 MiB、@提及、`--final`）、`history`、`quoted`、`bots list`、`skill …`、`schedule …`。请求带上环境变量里的 `BOTMUX_TURN_ID`，服务把它写成这一轮的 `outbound` / `session_tool` 事件，provider 转发给 botmux，结果经 `tool_result` 回来，命令最多等 180 秒。目标群、话题和权限都由 botmux 决定，命令里没有任何路由参数。
+- **`botmux` 命令**（`common/bin/botmux`）：`send`（文字或 `--content-file`、最多 4 张图片合计 2 MiB、`--mention` / `--mention-back` / `--no-mention`、`--response-kind progress|auxiliary|final`（`--final` 同 final）；这些参数和 botmux 注入给模型的说明一致。文件、视频、语音、卡片会被明确拒绝，因为 provider 只转发文字和图片）、`history`、`quoted`、`bots list`、`skill …`、`schedule …`。请求带上环境变量里的 `BOTMUX_TURN_ID`，服务把它写成这一轮的 `outbound` / `session_tool` 事件，provider 转发给 botmux，结果经 `tool_result` 回来，命令最多等 180 秒。目标群、话题和权限都由 botmux 决定，命令里没有任何路由参数。
 
 ### 3.7 技能同步
 
@@ -440,7 +440,7 @@ CLI ──(占位 key)──▶ 127.0.0.1:8765 代理 ──(真实 key)──�
 - **`host/bootstrap.sh`**（首次启动，root）：
   1. 安装 git、jq、CJK 字体（卡片截图用；找不到包时只告警），以及固定版本、校验过 sha256 的 Node（provider 要用；botmux 本身是自包含二进制，不依赖 Node）；
   2. 运行 `update.sh` 安装 provider 和主机脚本；
-  3. 以 `ec2-user` 运行 botmux 官方安装脚本（`botmux:botmuxVersion` 可以固定版本）；
+  3. 以 `ec2-user` 运行 botmux 官方安装脚本，装本项目测试过的版本（`TESTED_BOTMUX_VERSION`，现在是 `v3.56.0`）；`botmux:botmuxVersion` 可以改成别的 tag 或 `latest`。版本默认值写在 `bootstrap.sh` 而不是 user data 里，所以升级测试版本不会让已有主机停机重启；
   4. `loginctl enable-linger ec2-user`，让 botmux 的用户级服务在没有登录会话时也能运行；
   5. 把 `/opt/botmux-agentcore/bin` 加进 `ec2-user` 的 PATH。
 - **`host/update.sh`**（ec2-user）：从中转桶同步 `host/` 和 `provider/`，补上执行权限（S3 不保存文件权限，而 botmux 直接执行 provider 入口），然后 `npm ci --omit=dev`。

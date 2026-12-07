@@ -10,6 +10,13 @@ OPT=/opt/botmux-agentcore
 # shellcheck source=/dev/null
 source "$OPT/env"   # TRANSFER_BUCKET, AWS_REGION, STACK_NAME, BOTMUX_VERSION
 
+# The botmux release this project is tested with: the provider and the
+# container's botmux command follow its remote-runner protocol and the prompt
+# it gives the agent, and botmux changes both often. botmux:botmuxVersion in
+# cdk.json overrides it (a release tag, or "latest").
+TESTED_BOTMUX_VERSION=v3.56.0
+BOTMUX_VERSION=${BOTMUX_VERSION:-$TESTED_BOTMUX_VERSION}
+
 NODE_VERSION=v22.12.0
 NODE_SHA256=8cfd5a8b9afae5a2e0bd86b0148ca31d2589c0ea669c2d0b11c132e35d90ed68
 
@@ -34,7 +41,7 @@ chown ec2-user:ec2-user "$OPT/bin/update.sh"
 sudo -u ec2-user -i "$OPT/bin/update.sh"
 
 # botmux: the official single-binary installer, as ec2-user.
-sudo -u ec2-user -i bash -c "curl -fsSL https://raw.githubusercontent.com/deepcoldy/botmux/master/install.sh | ${BOTMUX_VERSION:+BOTMUX_VERSION=$BOTMUX_VERSION }sh"
+sudo -u ec2-user -i bash -c "curl -fsSL https://raw.githubusercontent.com/deepcoldy/botmux/master/install.sh | BOTMUX_VERSION=$BOTMUX_VERSION sh"
 
 # User services (botmux autostart) keep running without a login session.
 loginctl enable-linger ec2-user
